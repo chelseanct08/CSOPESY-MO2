@@ -1,3 +1,4 @@
+
 #ifndef PROCESS_H
 #define PROCESS_H
 
@@ -7,6 +8,8 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+class MemoryManager;
 
 struct Operand {
     bool isVariable;
@@ -25,7 +28,9 @@ struct Instruction {
         ADD,
         SUBTRACT,
         SLEEP,
-        FOR
+        FOR,
+        READ,
+        WRITE
     };
 
     Type type;
@@ -37,6 +42,7 @@ struct Instruction {
     int value;
     std::uint8_t sleepTicks;
     std::uint64_t repeatCount;
+    std::uint32_t memoryAddress;
     std::vector<Instruction> body;
 
     Instruction();
@@ -47,9 +53,25 @@ struct Instruction {
         const std::string& variable
     );
     static Instruction makeDeclare(const std::string& variable, int value);
-    static Instruction makeAdd(const std::string& destination, const Operand& first, const Operand& second);
-    static Instruction makeSubtract(const std::string& destination, const Operand& first, const Operand& second);
+    static Instruction makeAdd(
+        const std::string& destination,
+        const Operand& first,
+        const Operand& second
+    );
+    static Instruction makeSubtract(
+        const std::string& destination,
+        const Operand& first,
+        const Operand& second
+    );
     static Instruction makeSleep(std::uint64_t ticks);
+    static Instruction makeRead(
+        const std::string& variable,
+        std::uint32_t address
+    );
+    static Instruction makeWrite(
+        std::uint32_t address,
+        const Operand& value
+    );
     static Instruction makeFor(
         const std::vector<Instruction>& instructions,
         std::uint64_t repeats
@@ -65,28 +87,48 @@ public:
         FINISHED
     };
 
-    Process(const std::string& name, const std::vector<Instruction>& instructions);
+    Process(
+        const std::string& name,
+        const std::vector<Instruction>& instructions,
+        std::uint64_t memorySize = 256
+    );
 
     const std::string& getName() const;
     const std::string& getCreatedAt() const;
     std::uint64_t getPid() const;
+    std::uint64_t getMemorySize() const;
+
+    std::uint64_t getNextMemoryPage(std::uint64_t frameSize) const;
+    bool isNextMemoryAccessValid() const;
+
+    bool hasMemoryAccessViolation() const;
+    std::uint32_t getInvalidAddress() const;
+
     State getState() const;
     void setState(State newState);
     bool isFinished() const;
+
     std::size_t getInstructionCount() const;
     std::size_t getCurrentInstruction() const;
     std::uint64_t getRemainingSleepTicks() const;
+
     std::vector<std::string> getLogs() const;
     std::unordered_map<std::string, std::uint16_t> getVariables() const;
 
-    void executeNextInstruction();
+    void executeNextInstruction(MemoryManager* memoryManager = nullptr);
     bool tickSleep();
 
 private:
     std::string name;
     std::string createdAt;
     std::uint64_t pid;
+    std::uint64_t memorySize;
+
+    bool memoryAccessViolation;
+    std::uint32_t invalidAddress;
+
     State state;
+
     struct ExecutionFrame {
         const std::vector<Instruction>* body;
         std::size_t nextIndex;
@@ -95,18 +137,24 @@ private:
 
     std::vector<Instruction> instructions;
     std::vector<ExecutionFrame> executionStack;
+
     std::unordered_map<std::string, std::uint16_t> variables;
     std::vector<std::string> logs;
+
     std::size_t instructionIndex;
     std::size_t instructionCount;
     std::uint64_t remainingSleepTicks;
+
     mutable std::mutex processMutex;
 
     const Instruction* nextExecutableInstruction();
+
     static std::size_t countExecutableInstructions(
         const std::vector<Instruction>& source
     );
+
     std::int64_t getOperandValue(const Operand& operand);
+
     static std::uint16_t clampValue(std::int64_t value);
 };
 

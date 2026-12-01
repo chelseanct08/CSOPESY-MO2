@@ -1,8 +1,10 @@
+
 #ifndef SCHEDULER_H
 #define SCHEDULER_H
 
 #include "Config.h"
 #include "Process.h"
+#include "MemoryManager.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -23,19 +25,30 @@ public:
     void stop();
 
     bool isRunning() const;
+
     std::uint64_t getCpuTicks() const;
+    std::uint64_t getIdleCpuTicks() const;
+    std::uint64_t getActiveCpuTicks() const;
+
     std::uint32_t getUsedCoreCount() const;
     std::uint32_t getAvailableCoreCount() const;
     double getCpuUtilization() const;
+
     std::vector<std::shared_ptr<Process>> getProcesses() const;
+
     bool waitForCpuTicks(
         std::uint64_t targetTick,
         const std::atomic<bool>& cancel
     ) const;
+
     void notifyTickWaiters();
+
+    MemoryManager& getMemoryManager();
+    const MemoryManager& getMemoryManager() const;
 
 private:
     Config config;
+    MemoryManager memoryManager;
 
     std::queue<std::shared_ptr<Process>> readyQueue;
     std::vector<std::shared_ptr<Process>> processes;
@@ -44,16 +57,21 @@ private:
 
     mutable std::mutex queueMutex;
     std::condition_variable queueCondition;
+
     mutable std::mutex processesMutex;
+
     mutable std::mutex tickMutex;
     mutable std::condition_variable tickCondition;
 
     std::atomic<bool> running;
     std::atomic<std::uint64_t> cpuTicks;
+    std::atomic<std::uint64_t> idleCpuTicks;
+    std::atomic<std::uint64_t> activeCpuTicks;
     std::atomic<std::uint32_t> activeCores;
 
     void workerFunction();
     void clockFunction();
+
     bool waitForCpuTick(
         std::uint64_t targetTick,
         std::uint64_t& observedTick

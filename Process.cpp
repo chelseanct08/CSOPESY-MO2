@@ -1,4 +1,6 @@
+
 #include "Process.h"
+#include "MemoryManager.h"
 
 #include <algorithm>
 #include <atomic>
@@ -15,10 +17,19 @@ namespace {
     std::string getCurrentDateTime() {
         const std::time_t currentTime = std::time(nullptr);
         std::tm localTime{};
+
+#ifdef _WIN32
         localtime_s(&localTime, &currentTime);
+#else
+        localtime_r(&currentTime, &localTime);
+#endif
 
         std::ostringstream formattedTime;
-        formattedTime << std::put_time(&localTime, "%m/%d/%Y %I:%M:%S%p");
+        formattedTime << std::put_time(
+            &localTime,
+            "%m/%d/%Y %I:%M:%S%p"
+        );
+
         return formattedTime.str();
     }
 
@@ -26,45 +37,45 @@ namespace {
         const std::vector<Instruction>& instructions
     ) {
         std::size_t maximumDepth = 0;
+
         for (const Instruction& instruction : instructions) {
             if (instruction.type == Instruction::FOR) {
                 maximumDepth = std::max(
                     maximumDepth,
                     static_cast<std::size_t>(1)
-                        + getMaximumForDepth(instruction.body)
+                    + getMaximumForDepth(instruction.body)
                 );
             }
         }
+
         return maximumDepth;
+    }
+
+    std::string formatAddress(std::uint32_t address) {
+        std::ostringstream output;
+        output << "0x" << std::hex << std::uppercase << address;
+        return output.str();
     }
 }
 
-Operand::Operand() {
-    isVariable = false;
-    variableName.clear();
-    value = 0;
+Operand::Operand()
+    : isVariable(false), value(0) {
 }
 
-Operand::Operand(int value) {
-    isVariable = false;
-    variableName.clear();
-    this->value = value;
+Operand::Operand(int value)
+    : isVariable(false), value(value) {
 }
 
-Operand::Operand(const std::string& variableName) {
-    isVariable = true;
-    this->variableName = variableName;
-    value = 0;
+Operand::Operand(const std::string& variableName)
+    : isVariable(true), variableName(variableName), value(0) {
 }
 
-Instruction::Instruction() {
-    type = PRINT;
-    text.clear();
-    variable.clear();
-    printVariable.clear();
-    value = 0;
-    sleepTicks = 0;
-    repeatCount = 0;
+Instruction::Instruction()
+    : type(PRINT),
+    value(0),
+    sleepTicks(0),
+    repeatCount(0),
+    memoryAddress(0) {
 }
 
 Instruction Instruction::makePrint(const std::string& message) {
@@ -85,7 +96,10 @@ Instruction Instruction::makePrintVariable(
     return instruction;
 }
 
-Instruction Instruction::makeDeclare(const std::string& variable, int value) {
+Instruction Instruction::makeDeclare(
+    const std::string& variable,
+    int value
+) {
     Instruction instruction;
     instruction.type = DECLARE;
     instruction.variable = variable;
@@ -123,8 +137,33 @@ Instruction Instruction::makeSleep(std::uint64_t ticks) {
     Instruction instruction;
     instruction.type = SLEEP;
     instruction.sleepTicks = static_cast<std::uint8_t>(
-        std::min<std::uint64_t>(ticks, std::numeric_limits<std::uint8_t>::max())
-    );
+        std::min<std::uint64_t>(
+            ticks,
+            std::numeric_limits<std::uint8_t>::max()
+        )
+        );
+    return instruction;
+}
+
+Instruction Instruction::makeRead(
+    const std::string& variable,
+    std::uint32_t address
+) {
+    Instruction instruction;
+    instruction.type = READ;
+    instruction.variable = variable;
+    instruction.memoryAddress = address;
+    return instruction;
+}
+
+Instruction Instruction::makeWrite(
+    std::uint32_t address,
+    const Operand& value
+) {
+    Instruction instruction;
+    instruction.type = WRITE;
+    instruction.memoryAddress = address;
+    instruction.operand1 = value;
     return instruction;
 }
 
@@ -147,21 +186,32 @@ Instruction Instruction::makeFor(
 
 Process::Process(
     const std::string& name,
-    const std::vector<Instruction>& instructions
-) : name(name),
-createdAt(getCurrentDateTime()),
-pid(nextProcessId.fetch_add(1)),
-state(READY),
-instructionIndex(0),
-instructionCount(0),
-remainingSleepTicks(0) {
+    const std::vector<Instruction>& instructions,
+    std::uint64_t memorySize
+)
+    : name(name),
+    createdAt(getCurrentDateTime()),
+    pid(nextProcessId.fetch_add(1)),
+    memorySize(memorySize),
+    memoryAccessViolation(false),
+    invalidAddress(0),
+    state(READY),
+    instructionIndex(0),
+    instructionCount(0),
+    remainingSleepTicks(0) {
     variables.emplace("x", 0);
     variables.emplace("y", 0);
     variables.emplace("z", 0);
+
     this->instructions = instructions;
     instructionCount = countExecutableInstructions(this->instructions);
+
     if (!this->instructions.empty()) {
-        executionStack.push_back({ &this->instructions, 0, 1 });
+        executionStack.push_back({
+            &this->instructions,
+            0,
+            1
+            });
     }
 
     if (instructionCount == 0) {
@@ -181,10 +231,13 @@ const Instruction* Process::nextExecutableInstruction() {
             else {
                 executionStack.pop_back();
             }
+
             continue;
         }
 
-        const Instruction& instruction = (*frame.body)[frame.nextIndex++];
+        const Instruction& instruction =
+            (*frame.body)[frame.nextIndex++];
+
         if (instruction.type != Instruction::FOR) {
             return &instruction;
         }
@@ -205,30 +258,34 @@ std::size_t Process::countExecutableInstructions(
     const std::vector<Instruction>& source
 ) {
     std::size_t count = 0;
+    const std::size_t maximum =
+        std::numeric_limits<std::size_t>::max();
 
     for (const Instruction& instruction : source) {
         std::size_t amount = 1;
+
         if (instruction.type == Instruction::FOR) {
             amount = 0;
+
             if (instruction.repeatCount > 0) {
                 const std::size_t bodyCount =
                     countExecutableInstructions(instruction.body);
+
                 if (bodyCount != 0
-                    && instruction.repeatCount
-                        > (static_cast<std::uint64_t>(
-                            static_cast<std::size_t>(-1)
-                            ) / bodyCount)) {
-                    amount = static_cast<std::size_t>(-1);
+                    && instruction.repeatCount > maximum / bodyCount) {
+                    amount = maximum;
                 }
                 else {
                     amount = bodyCount
-                        * static_cast<std::size_t>(instruction.repeatCount);
+                        * static_cast<std::size_t>(
+                            instruction.repeatCount
+                            );
                 }
             }
         }
 
-        if (amount > static_cast<std::size_t>(-1) - count) {
-            return static_cast<std::size_t>(-1);
+        if (amount > maximum - count) {
+            return maximum;
         }
 
         count += amount;
@@ -247,6 +304,70 @@ const std::string& Process::getCreatedAt() const {
 
 std::uint64_t Process::getPid() const {
     return pid;
+}
+
+std::uint64_t Process::getMemorySize() const {
+    return memorySize;
+}
+
+std::uint64_t Process::getNextMemoryPage(
+    std::uint64_t frameSize
+) const {
+    std::lock_guard<std::mutex> lock(processMutex);
+
+    if (frameSize == 0 || executionStack.empty()) {
+        return 0;
+    }
+
+    const ExecutionFrame& frame = executionStack.back();
+
+    if (frame.nextIndex >= frame.body->size()) {
+        return 0;
+    }
+
+    const Instruction& next = (*frame.body)[frame.nextIndex];
+
+    if (next.type == Instruction::READ ||
+        next.type == Instruction::WRITE) {
+        return static_cast<std::uint64_t>(next.memoryAddress) / frameSize;
+    }
+
+    return 0;
+}
+
+bool Process::isNextMemoryAccessValid() const {
+    std::lock_guard<std::mutex> lock(processMutex);
+
+    if (executionStack.empty()) {
+        return true;
+    }
+
+    const ExecutionFrame& frame = executionStack.back();
+
+    if (frame.nextIndex >= frame.body->size()) {
+        return true;
+    }
+
+    const Instruction& next = (*frame.body)[frame.nextIndex];
+
+    if (next.type != Instruction::READ &&
+        next.type != Instruction::WRITE) {
+        return true;
+    }
+
+    const std::uint64_t address = next.memoryAddress;
+
+    return address < memorySize && memorySize - address >= 2;
+}
+
+bool Process::hasMemoryAccessViolation() const {
+    std::lock_guard<std::mutex> lock(processMutex);
+    return memoryAccessViolation;
+}
+
+std::uint32_t Process::getInvalidAddress() const {
+    std::lock_guard<std::mutex> lock(processMutex);
+    return invalidAddress;
 }
 
 Process::State Process::getState() const {
@@ -284,7 +405,8 @@ std::vector<std::string> Process::getLogs() const {
     return logs;
 }
 
-std::unordered_map<std::string, std::uint16_t> Process::getVariables() const {
+std::unordered_map<std::string, std::uint16_t>
+Process::getVariables() const {
     std::lock_guard<std::mutex> lock(processMutex);
     return variables;
 }
@@ -307,21 +429,48 @@ std::int64_t Process::getOperandValue(const Operand& operand) {
     }
 
     const auto found = variables.find(operand.variableName);
+
     if (found == variables.end()) {
-        return variables.emplace(operand.variableName, 0).first->second;
+        return 0;
     }
 
     return found->second;
 }
 
-void Process::executeNextInstruction() {
+void Process::executeNextInstruction(MemoryManager* memoryManager) {
     std::lock_guard<std::mutex> lock(processMutex);
 
     if (state == FINISHED || state == WAITING) {
         return;
     }
 
+    // Validate READ/WRITE before advancing the execution stack.
+    if (!executionStack.empty()) {
+        const ExecutionFrame& frame = executionStack.back();
+
+        if (frame.nextIndex < frame.body->size()) {
+            const Instruction& next = (*frame.body)[frame.nextIndex];
+
+            if (next.type == Instruction::READ ||
+                next.type == Instruction::WRITE) {
+                const std::uint64_t address = next.memoryAddress;
+
+                if (address >= memorySize || memorySize - address < 2) {
+                    memoryAccessViolation = true;
+                    invalidAddress = next.memoryAddress;
+                    state = FINISHED;
+                    logs.push_back(
+                        "Memory access violation at "
+                        + formatAddress(invalidAddress)
+                    );
+                    return;
+                }
+            }
+        }
+    }
+
     const Instruction* nextInstruction = nextExecutableInstruction();
+
     if (nextInstruction == nullptr) {
         state = FINISHED;
         return;
@@ -338,33 +487,91 @@ void Process::executeNextInstruction() {
         else {
             logs.push_back(
                 instruction.text
-                + std::to_string(getOperandValue(
-                    Operand(instruction.printVariable)
-                ))
+                + std::to_string(
+                    getOperandValue(Operand(instruction.printVariable))
+                )
             );
         }
         break;
 
     case Instruction::DECLARE:
-        variables[instruction.variable] = clampValue(instruction.value);
+        if (variables.find(instruction.variable) != variables.end()
+            || variables.size() < 32) {
+            variables[instruction.variable] =
+                clampValue(instruction.value);
+        }
         break;
 
     case Instruction::ADD: {
         const std::int64_t first = getOperandValue(instruction.operand1);
         const std::int64_t second = getOperandValue(instruction.operand2);
-        variables[instruction.variable] = clampValue(first + second);
+
+        if (variables.find(instruction.variable) != variables.end()
+            || variables.size() < 32) {
+            variables[instruction.variable] = clampValue(first + second);
+        }
         break;
     }
 
     case Instruction::SUBTRACT: {
         const std::int64_t first = getOperandValue(instruction.operand1);
         const std::int64_t second = getOperandValue(instruction.operand2);
-        variables[instruction.variable] = clampValue(first - second);
+
+        if (variables.find(instruction.variable) != variables.end()
+            || variables.size() < 32) {
+            variables[instruction.variable] = clampValue(first - second);
+        }
+        break;
+    }
+
+    case Instruction::READ: {
+        if (memoryManager == nullptr) {
+            state = FINISHED;
+            logs.push_back("Memory manager unavailable for READ.");
+            break;
+        }
+
+        std::uint16_t value = 0;
+
+        if (!memoryManager->readWord(
+            pid,
+            instruction.memoryAddress,
+            value
+        )) {
+            state = READY;
+            return;
+        }
+
+        if (variables.find(instruction.variable) != variables.end()
+            || variables.size() < 32) {
+            variables[instruction.variable] = value;
+        }
+        break;
+    }
+
+    case Instruction::WRITE: {
+        if (memoryManager == nullptr) {
+            state = FINISHED;
+            logs.push_back("Memory manager unavailable for WRITE.");
+            break;
+        }
+
+        const std::int64_t value = getOperandValue(instruction.operand1);
+
+        if (!memoryManager->writeWord(
+            pid,
+            instruction.memoryAddress,
+            clampValue(value)
+        )) {
+            state = READY;
+            return;
+        }
         break;
     }
 
     case Instruction::SLEEP:
         remainingSleepTicks = instruction.sleepTicks;
+
         if (remainingSleepTicks > 0) {
             state = WAITING;
         }
@@ -375,6 +582,7 @@ void Process::executeNextInstruction() {
     }
 
     ++instructionIndex;
+
     if (instructionIndex >= instructionCount && state != WAITING) {
         state = FINISHED;
     }
@@ -388,6 +596,7 @@ bool Process::tickSleep() {
     }
 
     --remainingSleepTicks;
+
     if (remainingSleepTicks != 0) {
         return false;
     }

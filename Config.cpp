@@ -40,6 +40,10 @@ Config::Config() {
     minIns = 10;
     maxIns = 20;
     delaysPerExec = 0;
+    maxOverallMem = 1ULL << 20;
+    memPerFrame = 1ULL << 8;
+    minMemPerProc = 1ULL << 6;
+    maxMemPerProc = 1ULL << 16;
 }
 
 bool Config::loadConfig(const std::string& filename) {
@@ -92,7 +96,11 @@ bool Config::loadConfig(const std::string& filename) {
         "min-ins",
         "max-ins",
         "delay-per-exec",
-        "delays-per-exec"
+        "delays-per-exec",
+        "max-overall-mem",
+        "mem-per-frame",
+        "min-mem-per-proc",
+        "max-mem-per-proc"
     };
 
     for (const auto& setting : settings) {
@@ -132,6 +140,14 @@ bool Config::loadConfig(const std::string& filename) {
     const bool hasDelaysPerExec =
         settings.find("delays-per-exec") != settings.end();
 
+    const char* memoryKeys[] = { "max-overall-mem", "mem-per-frame", "min-mem-per-proc", "max-mem-per-proc" };
+    for (const char* key : memoryKeys) {
+        if (settings.find(key) == settings.end()) {
+            std::cout << "Error: Missing setting " << key << ".\n";
+            return false;
+        }
+    }
+
     if (!hasDelayPerExec && !hasDelaysPerExec) {
         std::cout << "Error: Missing setting delay-per-exec "
             << "(or delays-per-exec).\n";
@@ -144,6 +160,7 @@ bool Config::loadConfig(const std::string& filename) {
     std::uint64_t parsedMinIns = 0;
     std::uint64_t parsedMaxIns = 0;
     std::uint64_t parsedDelay = 0;
+    std::uint64_t parsedMaxMem = 0, parsedFrame = 0, parsedMinMem = 0, parsedMaxProc = 0;
 
     const std::string parsedScheduler = settings["scheduler"];
     if (parsedScheduler != "fcfs" && parsedScheduler != "rr") {
@@ -200,6 +217,11 @@ bool Config::loadConfig(const std::string& filename) {
         }
     }
 
+    if (!parseUnsigned(settings["max-overall-mem"], parsedMaxMem) || !parseUnsigned(settings["mem-per-frame"], parsedFrame) || !parseUnsigned(settings["min-mem-per-proc"], parsedMinMem) || !parseUnsigned(settings["max-mem-per-proc"], parsedMaxProc) || parsedMaxMem < 64 || parsedMaxMem > 65536 || parsedFrame < 64 || parsedFrame > 65536 || parsedMinMem < 64 || parsedMinMem > 65536 || parsedMaxProc < parsedMinMem || parsedMaxProc > 65536 || (parsedMaxMem & (parsedMaxMem - 1)) || (parsedFrame & (parsedFrame - 1)) || (parsedMinMem & (parsedMinMem - 1)) || (parsedMaxProc & (parsedMaxProc - 1)) || parsedMaxMem % parsedFrame != 0 || parsedFrame > parsedMaxMem) {
+        std::cout << "Error: invalid memory configuration; memory values must be powers of two from 64 to 65536, and total memory must be divisible by frame size.\n";
+        return false;
+    }
+
     if (parsedMinIns > parsedMaxIns) {
         std::cout << "Error: min-ins cannot exceed max-ins.\n";
         return false;
@@ -212,6 +234,10 @@ bool Config::loadConfig(const std::string& filename) {
     minIns = parsedMinIns;
     maxIns = parsedMaxIns;
     delaysPerExec = parsedDelay;
+    maxOverallMem = parsedMaxMem;
+    memPerFrame = parsedFrame;
+    minMemPerProc = parsedMinMem;
+    maxMemPerProc = parsedMaxProc;
 
     std::cout << "Configuration loaded successfully.\n";
     return true;

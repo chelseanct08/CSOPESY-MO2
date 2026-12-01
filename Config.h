@@ -13,6 +13,10 @@ public:
     std::uint64_t minIns;
     std::uint64_t maxIns;
     std::uint64_t delaysPerExec;
+    std::uint64_t maxOverallMem;
+    std::uint64_t memPerFrame;
+    std::uint64_t minMemPerProc;
+    std::uint64_t maxMemPerProc;
 
     Config();
 
