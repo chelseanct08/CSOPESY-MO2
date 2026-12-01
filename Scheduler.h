@@ -5,6 +5,7 @@
 #include "Config.h"
 #include "Process.h"
 #include "MemoryManager.h"
+#include "SynchronizationManager.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -33,6 +34,8 @@ public:
     std::uint32_t getUsedCoreCount() const;
     std::uint32_t getAvailableCoreCount() const;
     double getCpuUtilization() const;
+    bool isCoreBusy(std::uint32_t core) const;
+    std::size_t getReadyQueueSize() const;
 
     std::vector<std::shared_ptr<Process>> getProcesses() const;
 
@@ -49,6 +52,9 @@ public:
 private:
     Config config;
     MemoryManager memoryManager;
+    SynchronizationManager synchronizationManager;
+    // Each active worker needs at least one physical frame to make progress.
+    const std::uint32_t maxConcurrentProcesses;
 
     std::queue<std::shared_ptr<Process>> readyQueue;
     std::vector<std::shared_ptr<Process>> processes;
@@ -68,8 +74,9 @@ private:
     std::atomic<std::uint64_t> idleCpuTicks;
     std::atomic<std::uint64_t> activeCpuTicks;
     std::atomic<std::uint32_t> activeCores;
+    std::vector<std::atomic<bool>> coreBusy;
 
-    void workerFunction();
+    void workerFunction(std::uint32_t core);
     void clockFunction();
 
     bool waitForCpuTick(

@@ -1,6 +1,7 @@
 
 #include "Process.h"
 #include "MemoryManager.h"
+#include "SynchronizationManager.h"
 
 #include <algorithm>
 #include <atomic>
@@ -74,6 +75,7 @@ Instruction::Instruction()
     : type(PRINT),
     value(0),
     sleepTicks(0),
+    semaphorePermits(0),
     repeatCount(0),
     memoryAddress(0) {
 }
@@ -136,12 +138,7 @@ Instruction Instruction::makeSubtract(
 Instruction Instruction::makeSleep(std::uint64_t ticks) {
     Instruction instruction;
     instruction.type = SLEEP;
-    instruction.sleepTicks = static_cast<std::uint8_t>(
-        std::min<std::uint64_t>(
-            ticks,
-            std::numeric_limits<std::uint8_t>::max()
-        )
-        );
+    instruction.sleepTicks = ticks;
     return instruction;
 }
 
@@ -164,6 +161,18 @@ Instruction Instruction::makeWrite(
     instruction.type = WRITE;
     instruction.memoryAddress = address;
     instruction.operand1 = value;
+    return instruction;
+}
+
+Instruction Instruction::makeSemaphore(
+    Type type,
+    const std::string& name,
+    std::uint64_t permits
+) {
+    Instruction instruction;
+    instruction.type = type;
+    instruction.variable = name;
+    instruction.semaphorePermits = permits;
     return instruction;
 }
 
@@ -198,11 +207,9 @@ Process::Process(
     state(READY),
     instructionIndex(0),
     instructionCount(0),
-    remainingSleepTicks(0) {
-    variables.emplace("x", 0);
-    variables.emplace("y", 0);
-    variables.emplace("z", 0);
-
+    remainingSleepTicks(0),
+    blockedSemaphorePermits(0),
+    semaphorePermitAcquired(false) {
     this->instructions = instructions;
     instructionCount = countExecutableInstructions(this->instructions);
 
@@ -332,7 +339,16 @@ std::uint64_t Process::getNextMemoryPage(
         return static_cast<std::uint64_t>(next.memoryAddress) / frameSize;
     }
 
-    return 0;
+    const std::uint64_t pageCount =
+        (memorySize + frameSize - 1) / frameSize;
+    if (pageCount == 0) {
+        return 0;
+    }
+
+    // Model instruction fetches in small blocks so a process builds a working
+    // set across its virtual code pages without faulting on every instruction.
+    constexpr std::size_t instructionsPerCodeBlock = 4;
+    return (instructionIndex / instructionsPerCodeBlock) % pageCount;
 }
 
 bool Process::isNextMemoryAccessValid() const {
@@ -368,6 +384,11 @@ bool Process::hasMemoryAccessViolation() const {
 std::uint32_t Process::getInvalidAddress() const {
     std::lock_guard<std::mutex> lock(processMutex);
     return invalidAddress;
+}
+
+std::string Process::getMemoryAccessViolationTime() const {
+    std::lock_guard<std::mutex> lock(processMutex);
+    return memoryAccessViolationTime;
 }
 
 Process::State Process::getState() const {
@@ -437,36 +458,51 @@ std::int64_t Process::getOperandValue(const Operand& operand) {
     return found->second;
 }
 
+bool Process::storeVariableValue(
+    const std::string& name,
+    std::uint16_t value,
+    MemoryManager* memoryManager
+) {
+    auto slot = variableSlots.find(name);
+    std::size_t slotIndex = 0;
+    if (slot == variableSlots.end()) {
+        if (variableSlots.size() >= 32) {
+            return false;
+        }
+        slotIndex = variableSlots.size();
+    }
+    else {
+        slotIndex = slot->second;
+    }
+
+    if (memoryManager != nullptr
+        && !memoryManager->writeWord(
+            pid,
+            static_cast<std::uint32_t>(slotIndex * sizeof(std::uint16_t)),
+            value
+        )) {
+        return false;
+    }
+
+    if (slot == variableSlots.end()) {
+        variableSlots.emplace(name, slotIndex);
+    }
+    variables[name] = value;
+    return true;
+}
+
 void Process::executeNextInstruction(MemoryManager* memoryManager) {
+    executeNextInstruction(memoryManager, nullptr);
+}
+
+void Process::executeNextInstruction(
+    MemoryManager* memoryManager,
+    SynchronizationManager* synchronizationManager
+) {
     std::lock_guard<std::mutex> lock(processMutex);
 
     if (state == FINISHED || state == WAITING) {
         return;
-    }
-
-    // Validate READ/WRITE before advancing the execution stack.
-    if (!executionStack.empty()) {
-        const ExecutionFrame& frame = executionStack.back();
-
-        if (frame.nextIndex < frame.body->size()) {
-            const Instruction& next = (*frame.body)[frame.nextIndex];
-
-            if (next.type == Instruction::READ ||
-                next.type == Instruction::WRITE) {
-                const std::uint64_t address = next.memoryAddress;
-
-                if (address >= memorySize || memorySize - address < 2) {
-                    memoryAccessViolation = true;
-                    invalidAddress = next.memoryAddress;
-                    state = FINISHED;
-                    logs.push_back(
-                        "Memory access violation at "
-                        + formatAddress(invalidAddress)
-                    );
-                    return;
-                }
-            }
-        }
     }
 
     const Instruction* nextInstruction = nextExecutableInstruction();
@@ -478,6 +514,60 @@ void Process::executeNextInstruction(MemoryManager* memoryManager) {
 
     state = RUNNING;
     const Instruction& instruction = *nextInstruction;
+
+    if ((instruction.type == Instruction::READ
+        || instruction.type == Instruction::WRITE)
+        && (instruction.memoryAddress >= memorySize
+            || memorySize - instruction.memoryAddress < 2)) {
+        memoryAccessViolation = true;
+        invalidAddress = instruction.memoryAddress;
+        const std::time_t faultTime = std::time(nullptr);
+        std::tm localTime{};
+#ifdef _WIN32
+        localtime_s(&localTime, &faultTime);
+#else
+        localtime_r(&faultTime, &localTime);
+#endif
+        std::ostringstream formattedTime;
+        formattedTime << std::put_time(&localTime, "%H:%M:%S");
+        memoryAccessViolationTime = formattedTime.str();
+        state = FINISHED;
+        logs.push_back("Memory access violation at "
+            + formatAddress(invalidAddress));
+        return;
+    }
+
+    if (instruction.type == Instruction::ACQUIRE) {
+        if (semaphorePermitAcquired) {
+            semaphorePermitAcquired = false;
+        }
+        else if (synchronizationManager == nullptr) {
+            state = FINISHED;
+            logs.push_back("Synchronization manager unavailable.");
+        }
+        else if (!synchronizationManager->tryAcquire(
+            instruction.variable, instruction.semaphorePermits)) {
+            if (!executionStack.empty()
+                && executionStack.back().nextIndex > 0) {
+                --executionStack.back().nextIndex;
+            }
+            blockedSemaphore = instruction.variable;
+            blockedSemaphorePermits = instruction.semaphorePermits;
+            state = WAITING;
+            return;
+        }
+    }
+
+    auto assignVariable = [&](const std::string& name, std::uint16_t value) {
+        const bool alreadyAllocated = variableSlots.find(name) != variableSlots.end();
+        if (!alreadyAllocated && variableSlots.size() >= 32) {
+            return;
+        }
+        if (!storeVariableValue(name, value, memoryManager)) {
+            state = FINISHED;
+            logs.push_back("Unable to update process symbol table.");
+        }
+    };
 
     switch (instruction.type) {
     case Instruction::PRINT:
@@ -495,21 +585,14 @@ void Process::executeNextInstruction(MemoryManager* memoryManager) {
         break;
 
     case Instruction::DECLARE:
-        if (variables.find(instruction.variable) != variables.end()
-            || variables.size() < 32) {
-            variables[instruction.variable] =
-                clampValue(instruction.value);
-        }
+        assignVariable(instruction.variable, clampValue(instruction.value));
         break;
 
     case Instruction::ADD: {
         const std::int64_t first = getOperandValue(instruction.operand1);
         const std::int64_t second = getOperandValue(instruction.operand2);
 
-        if (variables.find(instruction.variable) != variables.end()
-            || variables.size() < 32) {
-            variables[instruction.variable] = clampValue(first + second);
-        }
+        assignVariable(instruction.variable, clampValue(first + second));
         break;
     }
 
@@ -517,10 +600,7 @@ void Process::executeNextInstruction(MemoryManager* memoryManager) {
         const std::int64_t first = getOperandValue(instruction.operand1);
         const std::int64_t second = getOperandValue(instruction.operand2);
 
-        if (variables.find(instruction.variable) != variables.end()
-            || variables.size() < 32) {
-            variables[instruction.variable] = clampValue(first - second);
-        }
+        assignVariable(instruction.variable, clampValue(first - second));
         break;
     }
 
@@ -538,14 +618,12 @@ void Process::executeNextInstruction(MemoryManager* memoryManager) {
             instruction.memoryAddress,
             value
         )) {
-            state = READY;
-            return;
+            state = FINISHED;
+            logs.push_back("Backing-store read failed.");
+            break;
         }
 
-        if (variables.find(instruction.variable) != variables.end()
-            || variables.size() < 32) {
-            variables[instruction.variable] = value;
-        }
+        assignVariable(instruction.variable, value);
         break;
     }
 
@@ -563,8 +641,9 @@ void Process::executeNextInstruction(MemoryManager* memoryManager) {
             instruction.memoryAddress,
             clampValue(value)
         )) {
-            state = READY;
-            return;
+            state = FINISHED;
+            logs.push_back("Backing-store write failed.");
+            break;
         }
         break;
     }
@@ -577,6 +656,29 @@ void Process::executeNextInstruction(MemoryManager* memoryManager) {
         }
         break;
 
+    case Instruction::SEMAPHORE_DECLARE:
+        if (synchronizationManager == nullptr
+            || !synchronizationManager->declareSemaphore(
+                instruction.variable, instruction.semaphorePermits)) {
+            logs.push_back("Semaphore declaration failed: "
+                + instruction.variable);
+        }
+        break;
+
+    case Instruction::ACQUIRE:
+        blockedSemaphore.clear();
+        blockedSemaphorePermits = 0;
+        break;
+
+    case Instruction::RELEASE:
+        if (synchronizationManager == nullptr
+            || !synchronizationManager->release(
+                instruction.variable, instruction.semaphorePermits)) {
+            logs.push_back("Semaphore release failed: "
+                + instruction.variable);
+        }
+        break;
+
     case Instruction::FOR:
         break;
     }
@@ -586,6 +688,23 @@ void Process::executeNextInstruction(MemoryManager* memoryManager) {
     if (instructionIndex >= instructionCount && state != WAITING) {
         state = FINISHED;
     }
+}
+
+bool Process::tryResumeFromSemaphore(
+    SynchronizationManager* synchronizationManager
+) {
+    std::lock_guard<std::mutex> lock(processMutex);
+    if (state != WAITING || blockedSemaphore.empty()
+        || synchronizationManager == nullptr
+        || !synchronizationManager->tryAcquire(
+            blockedSemaphore, blockedSemaphorePermits)) {
+        return false;
+    }
+    blockedSemaphore.clear();
+    blockedSemaphorePermits = 0;
+    semaphorePermitAcquired = true;
+    state = READY;
+    return true;
 }
 
 bool Process::tickSleep() {

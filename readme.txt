@@ -1,4 +1,4 @@
-MO1 - OS Emulator - Process Scheduler.pdf
+CSOPESY MO2 - Multitasking OS Emulator
 
 Members
 
@@ -7,20 +7,25 @@ Members
 - Serrano, Paul Rhazzel
 - Tamayo, Chelsea Nichole C.
 
-How to Compile and Run
+Build and Run in Visual Studio
 
-1. Open `Visual Studio` and load the `CSOPESY_MO1.slnx` solution file.
+1. Open CSOPESY_MO2.slnx.
+2. Select the x64 configuration and build the solution.
+3. Run the console application from Visual Studio.
+4. Keep config.txt in the program's working directory. At the prompt, type
+   initialize before using emulator commands.
 
-2. Build the project using:
+The program reads config.txt at startup. It writes utilization reports to
+csopesy-log.txt and simulated swapped pages to csopesy-backing-store.txt in
+the program's working directory.
 
-   `Build Solution`
+Main entry point: main.cpp (main())
 
-3. Run the program using:
-
-   `Start/Run` in Visual Studio.
-
-Entry Class File
-
-The `main()` function is located in:
-
-"main.cpp"
+Custom-process instructions supported by screen -c include PRINT, DECLARE,
+ADD, SUB/SUBTRACT, READ, WRITE, SLEEP, FOR, SEMAPHORE, ACQUIRE, and RELEASE.
+The custom process memory size may be omitted; in that form, the emulator
+chooses the smallest valid allocation that contains its READ/WRITE addresses.
+Use screen -r without a name to reopen the latest process screen and its logs.
+FOR syntax: FOR <count> { instruction; instruction }
+Semaphore syntax: SEMAPHORE <name> <permits>, ACQUIRE <name> [permits],
+and RELEASE <name> [permits].

@@ -69,9 +69,6 @@ private:
     std::vector<Frame> frames_;
     std::unordered_map<std::uint64_t, std::uint64_t> allocations_;
 
-    // Retains each process page's contents when it is not resident.
-    std::unordered_map<std::string, std::vector<std::uint8_t>> backingPages_;
-
     std::string backing_ = "csopesy-backing-store.txt";
 
     static std::string pageKey(
@@ -80,9 +77,19 @@ private:
     );
 
     bool accessPageLocked(std::uint64_t pid, std::uint64_t page);
-    void saveVictim(const Frame& frame);
-    void loadPage(Frame& frame, std::uint64_t pid, std::uint64_t page);
-    void writeBackingStore() const;
+    bool saveVictim(const Frame& frame);
+    bool loadPage(Frame& frame, std::uint64_t pid, std::uint64_t page);
+    bool writeBackingPage(
+        std::uint64_t pid,
+        std::uint64_t page,
+        const std::vector<std::uint8_t>& data
+    ) const;
+    bool readBackingPage(
+        std::uint64_t pid,
+        std::uint64_t page,
+        std::vector<std::uint8_t>& data
+    ) const;
+    bool eraseBackingPage(std::uint64_t pid, std::uint64_t page) const;
 };
 
 #endif

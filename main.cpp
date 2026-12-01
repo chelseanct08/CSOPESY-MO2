@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <ctime>
 #include <iostream>
@@ -225,12 +226,17 @@ namespace {
             << "initialize                 Initialize the emulator\n"
             << "help                       Display available commands\n"
             << "screen -s <name> <bytes>     Create a process with memory\n"
-            << "screen -c <name> <bytes> \"<instructions>\" Create a custom process\n"
+            << "screen -c <name> [bytes] \"<instructions>\" Create a custom process\n"
+            << "  If omitted, memory is inferred from instruction addresses\n"
+            << "  Instructions: PRINT, DECLARE, ADD, SUB, READ, WRITE, SLEEP, FOR\n"
+            << "  Synchronization: SEMAPHORE <name> <permits>, ACQUIRE/RELEASE <name> [permits]\n"
             << "screen -r <name>            Reattach to a process\n"
             << "screen -ls                  List all processes\n"
             << "scheduler-start             Start automatic process generation\n"
+            << "scheduler-test              Alias for scheduler-start\n"
             << "scheduler-stop              Stop automatic process generation\n"
             << "report-util                 Generate the utilization report\n"
+            << "cpu-util                    Show per-core utilization and queue depth\n"
             << "process-smi                 Summarize memory and process usage\n"
             << "vmstat                      Show memory and paging statistics\n"
             << "exit                        Exit the emulator\n";
@@ -244,6 +250,13 @@ namespace {
         std::cout << prompt << std::flush;
 
 #ifdef _WIN32
+        DWORD consoleMode = 0;
+        const HANDLE standardInput = GetStdHandle(STD_INPUT_HANDLE);
+        if (standardInput == INVALID_HANDLE_VALUE
+            || !GetConsoleMode(standardInput, &consoleMode)) {
+            return static_cast<bool>(std::getline(std::cin, command));
+        }
+
         while (true) {
             if (_kbhit()) {
                 const int character = _getch();
@@ -478,189 +491,268 @@ namespace {
         const std::string& source,
         bool& valid
     ) {
-        std::vector<Instruction> result;
-        valid = true;
-
         auto trim = [](std::string& text) {
-            while (!text.empty() &&
-                (text.front() == ' ' || text.front() == '\t')) {
-                text.erase(text.begin());
+            const auto first = text.find_first_not_of(" \t\r\n");
+            if (first == std::string::npos) {
+                text.clear();
+                return;
             }
-
-            while (!text.empty() &&
-                (text.back() == ' ' || text.back() == '\t')) {
-                text.pop_back();
+            const auto last = text.find_last_not_of(" \t\r\n");
+            text = text.substr(first, last - first + 1);
+        };
+        auto parseUnsignedToken = [](const std::string& text, std::uint64_t& value) {
+            if (text.empty() || text.front() == '-') return false;
+            try {
+                std::size_t parsed = 0;
+                const unsigned long long number = std::stoull(text, &parsed, 10);
+                if (parsed != text.size()) return false;
+                value = static_cast<std::uint64_t>(number);
+                return true;
             }
-            };
-
-        auto unquote = [&](std::string& text) {
-            trim(text);
-
-            if (text.size() >= 2 &&
-                text.front() == '"' &&
-                text.back() == '"') {
-                text = text.substr(1, text.size() - 2);
-            }
-
-            trim(text);
-            };
-
-        std::stringstream all(source);
-        std::string part;
-
-        while (std::getline(all, part, ';')) {
-            trim(part);
-
-            if (part.empty()) {
-                continue;
-            }
-
-            std::istringstream line(part);
-            std::string op;
-            line >> op;
-
-            if (op == "PRINT" || part.rfind("PRINT", 0) == 0) {
-                std::string text = part.substr(5);
-                trim(text);
-
-                if (text.size() >= 2 &&
-                    text.front() == '(' &&
-                    text.back() == ')') {
-                    text = text.substr(1, text.size() - 2);
+            catch (...) { return false; }
+        };
+        auto split = [](const std::string& text, std::vector<std::string>& parts) {
+            bool quoted = false;
+            bool escaped = false;
+            int parentheses = 0;
+            int braces = 0;
+            std::size_t start = 0;
+            for (std::size_t i = 0; i < text.size(); ++i) {
+                const char c = text[i];
+                if (escaped) {
+                    escaped = false;
+                    continue;
                 }
+                if (quoted && c == '\\') {
+                    escaped = true;
+                    continue;
+                }
+                if (c == '"') {
+                    quoted = !quoted;
+                    continue;
+                }
+                if (quoted) {
+                    continue;
+                }
+                if (c == '(') ++parentheses;
+                else if (c == ')') --parentheses;
+                else if (c == '{') ++braces;
+                else if (c == '}') --braces;
+                else if (c == ';' && parentheses == 0 && braces == 0) {
+                    parts.push_back(text.substr(start, i - start));
+                    start = i + 1;
+                }
+                if (parentheses < 0 || braces < 0) return false;
+            }
+            if (quoted || parentheses != 0 || braces != 0) return false;
+            parts.push_back(text.substr(start));
+            return true;
+        };
 
-                trim(text);
-
-                const std::size_t plus = text.find('+');
-
-                if (plus != std::string::npos) {
-                    std::string prefix = text.substr(0, plus);
-                    std::string variable = text.substr(plus + 1);
-
-                    unquote(prefix);
-                    trim(variable);
-                    unquote(variable);
-
-                    if (variable.empty()) {
-                        valid = false;
-                        break;
+        std::function<std::vector<Instruction>(const std::string&, unsigned)> parse;
+        parse = [&](const std::string& text, unsigned depth) {
+            std::vector<Instruction> result;
+            if (depth > 3) {
+                valid = false;
+                return result;
+            }
+            std::vector<std::string> parts;
+            if (!split(text, parts)) {
+                valid = false;
+                return result;
+            }
+            for (std::string part : parts) {
+                trim(part);
+                if (part.empty()) continue;
+                std::istringstream line(part);
+                std::string op;
+                if (!(line >> op)) continue;
+                std::string extra;
+                auto exact = [&]() { return !(line >> extra); };
+                if (op == "PRINT" || part.rfind("PRINT", 0) == 0) {
+                    std::string expression = part.substr(5);
+                    trim(expression);
+                    if (expression.empty()) { valid = false; break; }
+                    if (expression.size() >= 2 && expression.front() == '(' &&
+                        expression.back() == ')') {
+                        expression = expression.substr(1, expression.size() - 2);
+                        trim(expression);
                     }
-
-                    result.push_back(
-                        Instruction::makePrintVariable(prefix, variable)
-                    );
-                }
-                else {
-                    std::string value = text;
-                    unquote(value);
-
-                    bool identifier = !value.empty() &&
-                        (std::isalpha(
-                            static_cast<unsigned char>(value.front())
-                        ) || value.front() == '_') &&
-                        std::all_of(
-                            value.begin(),
-                            value.end(),
-                            [](unsigned char c) {
-                                return std::isalnum(c) || c == '_';
-                            }
-                        );
-
-                    if (identifier) {
-                        result.push_back(
-                            Instruction::makePrintVariable("", value)
-                        );
+                    bool quoted = false;
+                    std::size_t plus = std::string::npos;
+                    for (std::size_t i = 0; i < expression.size(); ++i) {
+                        if (expression[i] == '"' && (i == 0 || expression[i - 1] != '\\'))
+                            quoted = !quoted;
+                        else if (expression[i] == '+' && !quoted) { plus = i; break; }
+                    }
+                    auto unquote = [&](std::string value) {
+                        trim(value);
+                        if (value.size() >= 2 && value.front() == '"' && value.back() == '"')
+                            value = value.substr(1, value.size() - 2);
+                        trim(value);
+                        return value;
+                    };
+                    if (plus != std::string::npos) {
+                        const std::string prefix = unquote(expression.substr(0, plus));
+                        const std::string variable = unquote(expression.substr(plus + 1));
+                        if (variable.empty()) { valid = false; break; }
+                        result.push_back(Instruction::makePrintVariable(prefix, variable));
                     }
                     else {
-                        result.push_back(Instruction::makePrint(value));
+                        const std::string value = unquote(expression);
+                        const bool identifier = !value.empty() &&
+                            (std::isalpha(static_cast<unsigned char>(value.front())) || value.front() == '_') &&
+                            std::all_of(value.begin(), value.end(), [](unsigned char c) {
+                                return std::isalnum(c) || c == '_';
+                            });
+                        result.push_back(identifier
+                            ? Instruction::makePrintVariable("", value)
+                            : Instruction::makePrint(value));
                     }
                 }
-            }
-            else if (op == "DECLARE") {
-                std::string name;
-                int value;
-
-                if (!(line >> name >> value)) {
-                    valid = false;
-                    break;
+                else if (op == "DECLARE") {
+                    std::string name;
+                    int value = 0;
+                    if (!(line >> name >> value) || !exact()) { valid = false; break; }
+                    result.push_back(Instruction::makeDeclare(name, value));
                 }
-
-                result.push_back(Instruction::makeDeclare(name, value));
-            }
-            else if (op == "ADD" || op == "SUB") {
-                std::string destination, first, second;
-
-                if (!(line >> destination >> first >> second)) {
-                    valid = false;
-                    break;
+                else if (op == "ADD" || op == "SUB" || op == "SUBTRACT") {
+                    std::string destination, first, second;
+                    if (!(line >> destination >> first >> second) || !exact()) { valid = false; break; }
+                    result.push_back(op == "ADD"
+                        ? Instruction::makeAdd(destination, parseOperand(first), parseOperand(second))
+                        : Instruction::makeSubtract(destination, parseOperand(first), parseOperand(second)));
                 }
-
-                if (op == "ADD") {
-                    result.push_back(
-                        Instruction::makeAdd(
-                            destination,
-                            parseOperand(first),
-                            parseOperand(second)
-                        )
-                    );
+                else if (op == "READ") {
+                    std::string variable, addressText;
+                    std::uint32_t address = 0;
+                    if (!(line >> variable >> addressText) || !exact() || !parseAddress(addressText, address)) {
+                        valid = false; break;
+                    }
+                    result.push_back(Instruction::makeRead(variable, address));
                 }
-                else {
-                    result.push_back(
-                        Instruction::makeSubtract(
-                            destination,
-                            parseOperand(first),
-                            parseOperand(second)
-                        )
-                    );
+                else if (op == "WRITE") {
+                    std::string addressText, valueText;
+                    std::uint32_t address = 0;
+                    if (!(line >> addressText >> valueText) || !exact() || !parseAddress(addressText, address)) {
+                        valid = false; break;
+                    }
+                    result.push_back(Instruction::makeWrite(address, parseOperand(valueText)));
                 }
-            }
-            else if (op == "READ") {
-                std::string variable, addressText;
-                std::uint32_t address;
-
-                if (!(line >> variable >> addressText) ||
-                    !parseAddress(addressText, address)) {
-                    valid = false;
-                    break;
+                else if (op == "SLEEP") {
+                    std::uint64_t ticks = 0;
+                    std::string tickText;
+                    if (!(line >> tickText) || !exact() || !parseUnsignedToken(tickText, ticks)) {
+                        valid = false; break;
+                    }
+                    result.push_back(Instruction::makeSleep(ticks));
                 }
-
-                result.push_back(
-                    Instruction::makeRead(variable, address)
-                );
-            }
-            else if (op == "WRITE") {
-                std::string addressText, valueText;
-                std::uint32_t address;
-
-                if (!(line >> addressText >> valueText) ||
-                    !parseAddress(addressText, address)) {
-                    valid = false;
-                    break;
+                else if (op == "FOR") {
+                    std::uint64_t repeats = 0;
+                    std::string repeatText;
+                    if (!(line >> repeatText) || !parseUnsignedToken(repeatText, repeats)) {
+                        valid = false; break;
+                    }
+                    std::string body;
+                    std::getline(line, body);
+                    trim(body);
+                    if (body.size() < 2 || body.front() != '{' || body.back() != '}') {
+                        valid = false; break;
+                    }
+                    body = body.substr(1, body.size() - 2);
+                    try {
+                        result.push_back(Instruction::makeFor(parse(body, depth + 1), repeats));
+                    }
+                    catch (...) { valid = false; break; }
                 }
-
-                result.push_back(
-                    Instruction::makeWrite(
-                        address,
-                        parseOperand(valueText)
-                    )
-                );
+                else if (op == "SEMAPHORE" || op == "ACQUIRE" || op == "RELEASE") {
+                    std::string name;
+                    std::uint64_t permits = 1;
+                    if (op == "SEMAPHORE") {
+                        std::string subcommand;
+                        if (!(line >> subcommand)) { valid = false; break; }
+                        if (subcommand == "DECLARE") {
+                            std::string permitText;
+                            if (!(line >> name >> permitText) || !exact()
+                                || !parseUnsignedToken(permitText, permits)
+                                || permits == 0) {
+                                valid = false; break;
+                            }
+                        }
+                        else {
+                            name = subcommand;
+                            if (name.empty()) { valid = false; break; }
+                            std::string permitText;
+                            if (line >> permitText) {
+                                if (!exact() || !parseUnsignedToken(permitText, permits)
+                                    || permits == 0) { valid = false; break; }
+                            }
+                            else if (!line.eof()) {
+                                valid = false; break;
+                            }
+                        }
+                        result.push_back(Instruction::makeSemaphore(Instruction::SEMAPHORE_DECLARE, name, permits));
+                    }
+                    else {
+                        if (!(line >> name)) { valid = false; break; }
+                        std::string permitText;
+                        if (line >> permitText) {
+                            if (!exact() || !parseUnsignedToken(permitText, permits)
+                                || permits == 0) { valid = false; break; }
+                        }
+                        else if (!line.eof()) { valid = false; break; }
+                        result.push_back(Instruction::makeSemaphore(
+                            op == "ACQUIRE" ? Instruction::ACQUIRE : Instruction::RELEASE,
+                            name, permits));
+                    }
+                }
+                else { valid = false; break; }
+                if (result.size() > 50) { valid = false; break; }
             }
-            else {
-                valid = false;
-                break;
-            }
+            return result;
+        };
 
-            if (result.size() > 50) {
-                valid = false;
-                break;
-            }
-        }
-
-        if (result.empty() || result.size() > 50) {
-            valid = false;
-        }
-
+        valid = true;
+        std::vector<Instruction> result = parse(source, 0);
+        std::function<std::size_t(const std::vector<Instruction>&)> count =
+            [&](const std::vector<Instruction>& instructions) {
+                std::size_t total = 0;
+                for (const Instruction& instruction : instructions) {
+                    ++total;
+                    total += count(instruction.body);
+                }
+                return total;
+            };
+        if (result.empty() || count(result) > 50) valid = false;
         return result;
+    }
+
+    std::uint64_t inferMemorySize(
+        const std::vector<Instruction>& instructions
+    ) {
+        std::uint64_t requiredBytes = 64;
+
+        for (const Instruction& instruction : instructions) {
+            if (instruction.type == Instruction::READ
+                || instruction.type == Instruction::WRITE) {
+                requiredBytes = std::max(
+                    requiredBytes,
+                    static_cast<std::uint64_t>(instruction.memoryAddress) + 2
+                );
+            }
+
+            if (instruction.type == Instruction::FOR) {
+                requiredBytes = std::max(
+                    requiredBytes, inferMemorySize(instruction.body)
+                );
+            }
+        }
+
+        std::uint64_t allocation = 64;
+        while (allocation < requiredBytes && allocation < 65536) {
+            allocation *= 2;
+        }
+        return allocation;
     }
 
     void printProcessSmi(const Scheduler& scheduler) {
@@ -683,7 +775,9 @@ namespace {
         for (const auto& process : scheduler.getProcesses()) {
             std::cout << process->getName()
                 << " PID=" << process->getPid()
-                << " Memory=" << process->getMemorySize()
+                << " VirtualMemory=" << process->getMemorySize()
+                << " bytes ResidentMemory="
+                << memory.residentPages(process->getPid()) * memory.frameBytes()
                 << " bytes ResidentPages="
                 << memory.residentPages(process->getPid()) << '\n';
         }
@@ -712,10 +806,12 @@ namespace {
             << " bytes\n";
         std::cout << "Active processes: " << active << '\n';
         std::cout << "Inactive processes: " << inactive << '\n';
-        std::cout << "Idle CPU ticks: 0\n";
-        std::cout << "Active CPU ticks: " << scheduler.getCpuTicks()
+        std::cout << "Idle CPU ticks: " << scheduler.getIdleCpuTicks()
             << '\n';
-        std::cout << "Total CPU ticks: " << scheduler.getCpuTicks()
+        std::cout << "Active CPU ticks: " << scheduler.getActiveCpuTicks()
+            << '\n';
+        std::cout << "Total CPU ticks: "
+            << scheduler.getIdleCpuTicks() + scheduler.getActiveCpuTicks()
             << '\n';
         std::cout << "Num paged in: " << memory.pageIns() << '\n';
         std::cout << "Num paged out: " << memory.pageOuts() << '\n';
@@ -727,6 +823,7 @@ int main() {
     std::unique_ptr<Scheduler> scheduler;
     std::unordered_map<std::string, std::shared_ptr<Process>> screens;
     std::mutex screensMutex;
+    std::string mostRecentProcessName;
 
     std::atomic<bool> generating(false);
     std::thread generatorThread;
@@ -746,6 +843,14 @@ int main() {
         std::istringstream input(command);
         std::string action;
         input >> action;
+
+        if (action == "scheduler") {
+            std::string schedulerOption;
+            input >> schedulerOption;
+            if (schedulerOption == "-start") action = "scheduler-start";
+            else if (schedulerOption == "-stop") action = "scheduler-stop";
+            else if (schedulerOption == "-test") action = "scheduler-test";
+        }
 
         if (action.empty()) {
             continue;
@@ -790,45 +895,65 @@ int main() {
             input >> option >> name;
 
             if (option == "-s" || option == "-c") {
-                std::uint64_t memorySize = 0;
-                std::string memoryText;
-
-                if (!(input >> memoryText)) {
-                    std::cout
-                        << "Usage: screen -s <process_name> <memory_size>\n";
-                    continue;
-                }
-
-                try {
-                    std::size_t used = 0;
-                    memorySize = std::stoull(memoryText, &used);
-
-                    if (used != memoryText.size()) {
-                        memorySize = 0;
+                if (name.empty()) {
+                    std::cout << "Usage: screen " << option
+                        << " <process_name> ";
+                    if (option == "-s") {
+                        std::cout << "<memory_size>\n";
                     }
-                }
-                catch (...) {
-                    memorySize = 0;
-                }
-
-                if (memorySize < 64 ||
-                    memorySize > 65536 ||
-                    (memorySize & (memorySize - 1)) != 0) {
-                    std::cout
-                        << "Invalid memory allocation. Use a power of 2 "
-                        << "from 64 to 65536 bytes.\n";
+                    else {
+                        std::cout << "[memory_size] \"<instructions>\"\n";
+                    }
                     continue;
                 }
 
+                std::uint64_t memorySize = 0;
+                std::string commandTail;
+                std::getline(input, commandTail);
+                const std::size_t firstArgument = commandTail.find_first_not_of(" \t");
+                if (firstArgument != std::string::npos) {
+                    commandTail.erase(0, firstArgument);
+                }
+
+                std::string instructionText;
+                bool inferMemory = false;
                 std::vector<Instruction> processInstructions;
 
                 if (option == "-c") {
-                    std::string instructionText;
-                    std::getline(input, instructionText);
+                    if (commandTail.empty()) {
+                        std::cout << "Usage: screen -c <process_name> "
+                            << "[memory_size] \"<instructions>\"\n";
+                        continue;
+                    }
 
-                    while (!instructionText.empty() &&
-                        instructionText.front() == ' ') {
-                        instructionText.erase(instructionText.begin());
+                    if (commandTail.front() == '"') {
+                        inferMemory = true;
+                        instructionText = commandTail;
+                    }
+                    else {
+                        std::istringstream tailInput(commandTail);
+                        std::string memoryText;
+                        if (!(tailInput >> memoryText)) {
+                            std::cout << "Usage: screen -c <process_name> "
+                                << "[memory_size] \"<instructions>\"\n";
+                            continue;
+                        }
+
+                        try {
+                            std::size_t used = 0;
+                            memorySize = std::stoull(memoryText, &used);
+                            if (used != memoryText.size()) memorySize = 0;
+                        }
+                        catch (...) {
+                            memorySize = 0;
+                        }
+
+                        std::getline(tailInput, instructionText);
+                        const std::size_t instructionStart =
+                            instructionText.find_first_not_of(" \t");
+                        if (instructionStart != std::string::npos) {
+                            instructionText.erase(0, instructionStart);
+                        }
                     }
 
                     if (instructionText.size() >= 2 &&
@@ -837,6 +962,12 @@ int main() {
                         instructionText = instructionText.substr(
                             1, instructionText.size() - 2
                         );
+                    }
+                    std::size_t escapedQuote = 0;
+                    while ((escapedQuote = instructionText.find("\\\"", escapedQuote))
+                        != std::string::npos) {
+                        instructionText.replace(escapedQuote, 2, "\"");
+                        ++escapedQuote;
                     }
 
                     bool validInstructions = false;
@@ -850,9 +981,38 @@ int main() {
                             << "semicolon-separated instructions.\n";
                         continue;
                     }
+
+                    if (inferMemory) {
+                        memorySize = inferMemorySize(processInstructions);
+                    }
                 }
                 else {
+                    std::istringstream tailInput(commandTail);
+                    std::string memoryText;
+                    std::string extra;
+                    if (!(tailInput >> memoryText) || (tailInput >> extra)) {
+                        std::cout << "Usage: screen -s <process_name> "
+                            << "<memory_size>\n";
+                        continue;
+                    }
+
+                    try {
+                        std::size_t used = 0;
+                        memorySize = std::stoull(memoryText, &used);
+                        if (used != memoryText.size()) memorySize = 0;
+                    }
+                    catch (...) {
+                        memorySize = 0;
+                    }
                     processInstructions = generateInstructions(name, config);
+                }
+
+                if (memorySize < 64 || memorySize > 65536
+                    || (memorySize & (memorySize - 1)) != 0) {
+                    std::cout
+                        << "Invalid memory allocation. Use a power of 2 "
+                        << "from 64 to 65536 bytes.\n";
+                    continue;
                 }
 
                 std::shared_ptr<Process> process;
@@ -870,6 +1030,7 @@ int main() {
                         name, processInstructions, memorySize
                     );
                     screens.emplace(name, process);
+                    mostRecentProcessName = name;
                 }
 
                 scheduler->addProcess(process);
@@ -878,6 +1039,12 @@ int main() {
                 printMainMenu();
             }
             else if (option == "-r") {
+                const bool useMostRecent = name.empty();
+                if (useMostRecent) {
+                    std::lock_guard<std::mutex> lock(screensMutex);
+                    name = mostRecentProcessName;
+                }
+
                 if (name.empty()) {
                     std::cout << "Usage: screen -r <process_name>\n";
                     continue;
@@ -899,24 +1066,15 @@ int main() {
                     address << "0x" << std::hex
                         << process->getInvalidAddress();
 
-                    const std::time_t now = std::time(nullptr);
-                    std::tm local{};
-
-#ifdef _WIN32
-                    localtime_s(&local, &now);
-#else
-                    localtime_r(&now, &local);
-#endif
-
                     std::cout << "Process " << name
                         << " shut down due to memory access violation error "
                         << "that occurred at "
-                        << std::put_time(&local, "%H:%M:%S")
+                        << process->getMemoryAccessViolationTime()
                         << ". " << address.str() << " invalid.\n";
                     continue;
                 }
 
-                if (!process || process->isFinished()) {
+                if (!process || (process->isFinished() && !useMostRecent)) {
                     std::cout << "Process " << name << " not found.\n";
                     continue;
                 }
@@ -937,11 +1095,11 @@ int main() {
             else {
                 std::cout
                     << "Usage: screen -s <name> <bytes>, "
-                    << "screen -c <name> <bytes> \"<instructions>\", "
-                    << "screen -r <name>, or screen -ls\n";
+                    << "screen -c <name> [bytes] \"<instructions>\", "
+                    << "screen -r [<name>], or screen -ls\n";
             }
         }
-        else if (action == "scheduler-start") {
+        else if (action == "scheduler-start" || action == "scheduler-test") {
             if (generating.exchange(true)) {
                 std::cout
                     << "Process generation is already running.\n";
@@ -953,6 +1111,16 @@ int main() {
             }
 
             generatorThread = std::thread([&]() {
+                std::mt19937_64 memoryGenerator(std::random_device{}());
+                std::vector<std::uint64_t> processMemoryOptions;
+                for (std::uint64_t size = config.minMemPerProc;
+                    size <= config.maxMemPerProc;) {
+                    processMemoryOptions.push_back(size);
+                    if (size > config.maxMemPerProc / 2) break;
+                    size *= 2;
+                }
+                std::uniform_int_distribution<std::size_t> memoryChoice(
+                    0, processMemoryOptions.size() - 1);
                 std::uint64_t nextTick =
                     scheduler->getCpuTicks() + config.batchProcessFreq;
 
@@ -968,24 +1136,8 @@ int main() {
                         << std::setfill('0') << processNumber;
 
                     std::string name = processName.str();
-                    std::uint64_t span =
-                        config.maxMemPerProc - config.minMemPerProc;
-                    std::uint64_t memorySize = config.minMemPerProc;
-
-                    if (span > 0) {
-                        memorySize = config.minMemPerProc +
-                            (static_cast<std::uint64_t>(std::rand()) %
-                                (span + 1));
-                    }
-
-                    std::uint64_t power = config.minMemPerProc;
-
-                    while (power < memorySize &&
-                        power <= config.maxMemPerProc / 2) {
-                        power *= 2;
-                    }
-
-                    memorySize = power;
+                    const std::uint64_t memorySize =
+                        processMemoryOptions[memoryChoice(memoryGenerator)];
 
                     auto process = std::make_shared<Process>(
                         name, generateInstructions(name, config), memorySize
@@ -1012,6 +1164,7 @@ int main() {
                         }
 
                         screens.emplace(name, process);
+                        mostRecentProcessName = name;
                     }
 
                     scheduler->addProcess(process);
@@ -1038,6 +1191,16 @@ int main() {
         }
         else if (action == "process-smi") {
             printProcessSmi(*scheduler);
+        }
+        else if (action == "cpu-util") {
+            std::cout << "CPU utilization by core\n";
+            std::cout << std::left << std::setw(12) << "Core"
+                << std::setw(16) << "Utilization" << "Ready queue\n";
+            for (std::uint32_t core = 0; core < config.numCpu; ++core) {
+                std::cout << std::left << std::setw(12) << ("CPU " + std::to_string(core + 1))
+                    << std::setw(16) << (scheduler->isCoreBusy(core) ? "100%" : "0%")
+                    << scheduler->getReadyQueueSize() << '\n';
+            }
         }
         else if (action == "vmstat") {
             printVmstat(*scheduler);

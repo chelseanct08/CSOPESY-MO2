@@ -175,8 +175,9 @@ bool Config::loadConfig(const std::string& filename) {
     }
 
     if (!parseUnsigned(settings["quantum-cycles"], parsedQuantum)
-        || parsedQuantum < 1) {
-        std::cout << "Error: quantum-cycles must be between 1 and 2^32.\n";
+        || (parsedScheduler == "rr" && parsedQuantum < 1)) {
+        std::cout << "Error: quantum-cycles must be between 1 and 2^32 "
+            << "when scheduler is rr.\n";
         return false;
     }
 

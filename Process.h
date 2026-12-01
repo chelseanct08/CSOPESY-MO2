@@ -10,6 +10,7 @@
 #include <vector>
 
 class MemoryManager;
+class SynchronizationManager;
 
 struct Operand {
     bool isVariable;
@@ -30,7 +31,10 @@ struct Instruction {
         SLEEP,
         FOR,
         READ,
-        WRITE
+        WRITE,
+        SEMAPHORE_DECLARE,
+        ACQUIRE,
+        RELEASE
     };
 
     Type type;
@@ -40,7 +44,8 @@ struct Instruction {
     Operand operand1;
     Operand operand2;
     int value;
-    std::uint8_t sleepTicks;
+    std::uint64_t sleepTicks;
+    std::uint64_t semaphorePermits;
     std::uint64_t repeatCount;
     std::uint32_t memoryAddress;
     std::vector<Instruction> body;
@@ -71,6 +76,11 @@ struct Instruction {
     static Instruction makeWrite(
         std::uint32_t address,
         const Operand& value
+    );
+    static Instruction makeSemaphore(
+        Type type,
+        const std::string& name,
+        std::uint64_t permits
     );
     static Instruction makeFor(
         const std::vector<Instruction>& instructions,
@@ -103,6 +113,7 @@ public:
 
     bool hasMemoryAccessViolation() const;
     std::uint32_t getInvalidAddress() const;
+    std::string getMemoryAccessViolationTime() const;
 
     State getState() const;
     void setState(State newState);
@@ -116,6 +127,13 @@ public:
     std::unordered_map<std::string, std::uint16_t> getVariables() const;
 
     void executeNextInstruction(MemoryManager* memoryManager = nullptr);
+    void executeNextInstruction(
+        MemoryManager* memoryManager,
+        SynchronizationManager* synchronizationManager
+    );
+    bool tryResumeFromSemaphore(
+        SynchronizationManager* synchronizationManager
+    );
     bool tickSleep();
 
 private:
@@ -126,6 +144,7 @@ private:
 
     bool memoryAccessViolation;
     std::uint32_t invalidAddress;
+    std::string memoryAccessViolationTime;
 
     State state;
 
@@ -139,11 +158,15 @@ private:
     std::vector<ExecutionFrame> executionStack;
 
     std::unordered_map<std::string, std::uint16_t> variables;
+    std::unordered_map<std::string, std::size_t> variableSlots;
     std::vector<std::string> logs;
 
     std::size_t instructionIndex;
     std::size_t instructionCount;
     std::uint64_t remainingSleepTicks;
+    std::string blockedSemaphore;
+    std::uint64_t blockedSemaphorePermits;
+    bool semaphorePermitAcquired;
 
     mutable std::mutex processMutex;
 
@@ -154,6 +177,11 @@ private:
     );
 
     std::int64_t getOperandValue(const Operand& operand);
+    bool storeVariableValue(
+        const std::string& name,
+        std::uint16_t value,
+        MemoryManager* memoryManager
+    );
 
     static std::uint16_t clampValue(std::int64_t value);
 };

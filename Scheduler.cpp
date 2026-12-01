@@ -7,11 +7,17 @@
 Scheduler::Scheduler(const Config& config)
     : config(config),
     memoryManager(config.maxOverallMem, config.memPerFrame),
+    maxConcurrentProcesses(static_cast<std::uint32_t>(std::min<std::uint64_t>(
+        config.numCpu, config.maxOverallMem / config.memPerFrame))),
     running(false),
     cpuTicks(0),
     idleCpuTicks(0),
     activeCpuTicks(0),
-    activeCores(0) {
+    activeCores(0),
+    coreBusy(config.numCpu) {
+    for (auto& busy : coreBusy) {
+        busy.store(false);
+    }
 }
 
 Scheduler::~Scheduler() {
@@ -63,7 +69,7 @@ void Scheduler::start() {
     workers.reserve(config.numCpu);
 
     for (std::uint32_t core = 0; core < config.numCpu; ++core) {
-        workers.emplace_back(&Scheduler::workerFunction, this);
+        workers.emplace_back(&Scheduler::workerFunction, this, core);
     }
 }
 
@@ -121,6 +127,15 @@ double Scheduler::getCpuUtilization() const {
 
     return static_cast<double>(activeCores.load()) * 100.0
         / static_cast<double>(config.numCpu);
+}
+
+bool Scheduler::isCoreBusy(std::uint32_t core) const {
+    return core < coreBusy.size() && coreBusy[core].load();
+}
+
+std::size_t Scheduler::getReadyQueueSize() const {
+    std::lock_guard<std::mutex> lock(queueMutex);
+    return readyQueue.size();
 }
 
 std::vector<std::shared_ptr<Process>> Scheduler::getProcesses() const {
@@ -197,7 +212,8 @@ void Scheduler::clockFunction() {
         bool processBecameReady = false;
 
         for (const std::shared_ptr<Process>& process : processSnapshot) {
-            if (process && process->tickSleep()) {
+            if (process && (process->tickSleep()
+                || process->tryResumeFromSemaphore(&synchronizationManager))) {
                 std::lock_guard<std::mutex> lock(queueMutex);
                 readyQueue.push(process);
                 processBecameReady = true;
@@ -212,7 +228,7 @@ void Scheduler::clockFunction() {
     }
 }
 
-void Scheduler::workerFunction() {
+void Scheduler::workerFunction(std::uint32_t core) {
     while (running.load()) {
         std::shared_ptr<Process> process;
 
@@ -220,7 +236,9 @@ void Scheduler::workerFunction() {
             std::unique_lock<std::mutex> lock(queueMutex);
 
             queueCondition.wait(lock, [this]() {
-                return !running.load() || !readyQueue.empty();
+                return !running.load()
+                    || (!readyQueue.empty()
+                        && activeCores.load() < maxConcurrentProcesses);
                 });
 
             if (!running.load()) {
@@ -229,16 +247,19 @@ void Scheduler::workerFunction() {
 
             process = readyQueue.front();
             readyQueue.pop();
+            activeCores.fetch_add(1);
         }
 
         if (!process
             || process->isFinished()
             || process->getState() != Process::READY) {
+            activeCores.fetch_sub(1);
+            queueCondition.notify_all();
             continue;
         }
 
         process->setState(Process::RUNNING);
-        activeCores.fetch_add(1);
+        coreBusy[core].store(true);
 
         std::uint64_t executedTicks = 0;
         std::uint64_t observedTick = cpuTicks.load();
@@ -268,7 +289,8 @@ void Scheduler::workerFunction() {
                 break;
             }
 
-            process->executeNextInstruction(&memoryManager);
+            process->executeNextInstruction(
+                &memoryManager, &synchronizationManager);
             ++executedTicks;
 
             const Process::State state = process->getState();
@@ -299,6 +321,8 @@ void Scheduler::workerFunction() {
         }
 
         activeCores.fetch_sub(1);
+        coreBusy[core].store(false);
+        queueCondition.notify_all();
 
         if (process->getState() == Process::RUNNING) {
             process->setState(Process::READY);

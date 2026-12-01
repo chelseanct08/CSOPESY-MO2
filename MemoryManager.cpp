@@ -2,6 +2,7 @@
 #include "MemoryManager.h"
 
 #include <algorithm>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <limits>
@@ -55,7 +56,7 @@ bool MemoryManager::allocate(
         || bytes < 64
         || bytes > 65536
         || (bytes & (bytes - 1)) != 0
-        || bytes > total_) {
+        ) {
         return false;
     }
 
@@ -68,66 +69,185 @@ bool MemoryManager::allocate(
     return true;
 }
 
-void MemoryManager::writeBackingStore() const {
-    std::ofstream store(backing_, std::ios::trunc);
-
-    if (!store) {
-        return;
-    }
-
-    store << "# CSOPESY simulated backing store\n";
-    store << "# PAGE pid page byte_count hexadecimal_bytes\n";
-
-    for (const auto& entry : backingPages_) {
-        store << "PAGE " << entry.first << ' '
-            << entry.second.size() << ' ';
-
-        for (std::uint8_t byte : entry.second) {
-            store << std::hex
-                << std::setw(2)
-                << std::setfill('0')
-                << static_cast<unsigned int>(byte);
+bool MemoryManager::writeBackingPage(
+    std::uint64_t pid,
+    std::uint64_t page,
+    const std::vector<std::uint8_t>& data
+) const {
+    const std::filesystem::path original(backing_);
+    const std::filesystem::path temporary = original.string() + ".tmp";
+    std::ifstream input(backing_);
+    std::vector<std::string> retained;
+    std::string line;
+    while (std::getline(input, line)) {
+        std::istringstream fields(line);
+        std::string tag;
+        std::uint64_t savedPid = 0;
+        std::uint64_t savedPage = 0;
+        if (fields >> tag >> savedPid >> savedPage
+            && tag == "PAGE" && savedPid == pid && savedPage == page) {
+            continue;
         }
-
-        store << std::dec << '\n';
+        retained.push_back(line);
     }
+    input.close();
+
+    std::ofstream output(temporary, std::ios::trunc);
+    if (!output) {
+        return false;
+    }
+    output << "# CSOPESY simulated backing store\n";
+    output << "# PAGE pid page hexadecimal_bytes\n";
+    for (const std::string& retainedLine : retained) {
+        if (!retainedLine.empty() && retainedLine.front() != '#') {
+            output << retainedLine << '\n';
+        }
+    }
+    output << "PAGE " << pid << ' ' << page << ' ' << std::hex
+        << std::setfill('0');
+    for (std::uint8_t byte : data) {
+        output << std::setw(2) << static_cast<unsigned int>(byte);
+    }
+    output << std::dec << '\n';
+    output.close();
+    if (!output) {
+        std::error_code ignored;
+        std::filesystem::remove(temporary, ignored);
+        return false;
+    }
+
+    std::error_code error;
+    std::filesystem::rename(temporary, original, error);
+    if (error) {
+        std::filesystem::remove(original, error);
+        error.clear();
+        std::filesystem::rename(temporary, original, error);
+    }
+    if (error) {
+        std::filesystem::remove(temporary, error);
+        return false;
+    }
+    return true;
 }
 
-void MemoryManager::saveVictim(const Frame& frame) {
+bool MemoryManager::readBackingPage(
+    std::uint64_t pid,
+    std::uint64_t page,
+    std::vector<std::uint8_t>& data
+) const {
+    std::ifstream input(backing_);
+    std::string tag;
+    std::uint64_t savedPid = 0;
+    std::uint64_t savedPage = 0;
+    std::string bytes;
+    while (input >> tag) {
+        if (tag[0] == '#') {
+            std::string rest;
+            std::getline(input, rest);
+            continue;
+        }
+        if (tag != "PAGE" || !(input >> savedPid >> savedPage >> bytes)) {
+            std::string rest;
+            std::getline(input, rest);
+            continue;
+        }
+        if (savedPid != pid || savedPage != page) {
+            continue;
+        }
+        if (bytes.size() % 2 != 0) {
+            return false;
+        }
+        data.clear();
+        data.reserve(bytes.size() / 2);
+        for (std::size_t index = 0; index < bytes.size(); index += 2) {
+            try {
+                data.push_back(static_cast<std::uint8_t>(
+                    std::stoul(bytes.substr(index, 2), nullptr, 16)));
+            }
+            catch (...) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+bool MemoryManager::eraseBackingPage(
+    std::uint64_t pid,
+    std::uint64_t page
+) const {
+    const std::filesystem::path original(backing_);
+    const std::filesystem::path temporary = original.string() + ".tmp";
+    std::ifstream input(backing_);
+    std::ofstream output(temporary, std::ios::trunc);
+    if (!output) {
+        return false;
+    }
+    output << "# CSOPESY simulated backing store\n";
+    output << "# PAGE pid page hexadecimal_bytes\n";
+    std::string line;
+    while (std::getline(input, line)) {
+        std::istringstream fields(line);
+        std::string tag;
+        std::uint64_t savedPid = 0;
+        std::uint64_t savedPage = 0;
+        if (fields >> tag >> savedPid >> savedPage
+            && tag == "PAGE" && savedPid == pid && savedPage == page) {
+            continue;
+        }
+        if (!line.empty() && line.front() != '#') {
+            output << line << '\n';
+        }
+    }
+    input.close();
+    output.close();
+    if (!output) {
+        return false;
+    }
+    std::error_code error;
+    std::filesystem::rename(temporary, original, error);
+    if (error) {
+        std::filesystem::remove(original, error);
+        error.clear();
+        std::filesystem::rename(temporary, original, error);
+    }
+    return !error;
+}
+
+bool MemoryManager::saveVictim(const Frame& frame) {
     if (!frame.occupied) {
-        return;
+        return true;
     }
-
-    backingPages_[pageKey(frame.pid, frame.page)] = frame.data;
+    if (!writeBackingPage(frame.pid, frame.page, frame.data)) {
+        return false;
+    }
     ++out_;
-    writeBackingStore();
+    return true;
 }
 
-void MemoryManager::loadPage(
+bool MemoryManager::loadPage(
     Frame& frame,
     std::uint64_t pid,
     std::uint64_t page
 ) {
     frame.data.assign(static_cast<std::size_t>(frameSize_), 0);
-
-    const std::string key = pageKey(pid, page);
-    auto storedPage = backingPages_.find(key);
-
-    if (storedPage != backingPages_.end()) {
+    std::vector<std::uint8_t> storedPage;
+    if (readBackingPage(pid, page, storedPage)) {
         const std::size_t copySize = std::min(
             frame.data.size(),
-            storedPage->second.size()
+            storedPage.size()
         );
-
         std::copy_n(
-            storedPage->second.begin(),
+            storedPage.begin(),
             copySize,
             frame.data.begin()
         );
-
-        backingPages_.erase(storedPage);
-        writeBackingStore();
+        if (!eraseBackingPage(pid, page)) {
+            return false;
+        }
     }
+    return true;
 }
 
 bool MemoryManager::accessPageLocked(
@@ -138,7 +258,7 @@ bool MemoryManager::accessPageLocked(
 
     if (allocation == allocations_.end()
         || frameSize_ == 0
-        || page >= allocation->second / frameSize_) {
+        || page >= (allocation->second + frameSize_ - 1) / frameSize_) {
         return false;
     }
 
@@ -175,10 +295,14 @@ bool MemoryManager::accessPageLocked(
             }
         );
 
-        saveVictim(*target);
+        if (!saveVictim(*target)) {
+            return false;
+        }
     }
 
-    loadPage(*target, pid, page);
+    if (!loadPage(*target, pid, page)) {
+        return false;
+    }
 
     target->occupied = true;
     target->pid = pid;
@@ -233,27 +357,7 @@ bool MemoryManager::readWord(
     const std::uint64_t firstPage = firstAddress / frameSize_;
     const std::uint64_t secondPage = secondAddress / frameSize_;
 
-    if (!accessPageLocked(pid, firstPage)
-        || !accessPageLocked(pid, secondPage)) {
-        return false;
-    }
-
-    Frame* firstFrame = nullptr;
-    Frame* secondFrame = nullptr;
-
-    for (Frame& frame : frames_) {
-        if (frame.occupied && frame.pid == pid) {
-            if (frame.page == firstPage) {
-                firstFrame = &frame;
-            }
-
-            if (frame.page == secondPage) {
-                secondFrame = &frame;
-            }
-        }
-    }
-
-    if (firstFrame == nullptr || secondFrame == nullptr) {
+    if (!accessPageLocked(pid, firstPage)) {
         return false;
     }
 
@@ -262,10 +366,32 @@ bool MemoryManager::readWord(
     const std::size_t secondOffset =
         static_cast<std::size_t>(secondAddress % frameSize_);
 
-    const std::uint16_t low =
-        firstFrame->data[firstOffset];
-    const std::uint16_t high =
-        secondFrame->data[secondOffset];
+    Frame* firstFrame = nullptr;
+    for (Frame& frame : frames_) {
+        if (frame.occupied && frame.pid == pid && frame.page == firstPage) {
+            firstFrame = &frame;
+            break;
+        }
+    }
+    if (firstFrame == nullptr) {
+        return false;
+    }
+    const std::uint16_t low = firstFrame->data[firstOffset];
+    if (firstPage != secondPage
+        && !accessPageLocked(pid, secondPage)) {
+        return false;
+    }
+    Frame* secondFrame = nullptr;
+    for (Frame& frame : frames_) {
+        if (frame.occupied && frame.pid == pid && frame.page == secondPage) {
+            secondFrame = &frame;
+            break;
+        }
+    }
+    if (secondFrame == nullptr) {
+        return false;
+    }
+    const std::uint16_t high = secondFrame->data[secondOffset];
 
     value = static_cast<std::uint16_t>(low | (high << 8));
     return true;
@@ -292,27 +418,7 @@ bool MemoryManager::writeWord(
     const std::uint64_t firstPage = firstAddress / frameSize_;
     const std::uint64_t secondPage = secondAddress / frameSize_;
 
-    if (!accessPageLocked(pid, firstPage)
-        || !accessPageLocked(pid, secondPage)) {
-        return false;
-    }
-
-    Frame* firstFrame = nullptr;
-    Frame* secondFrame = nullptr;
-
-    for (Frame& frame : frames_) {
-        if (frame.occupied && frame.pid == pid) {
-            if (frame.page == firstPage) {
-                firstFrame = &frame;
-            }
-
-            if (frame.page == secondPage) {
-                secondFrame = &frame;
-            }
-        }
-    }
-
-    if (firstFrame == nullptr || secondFrame == nullptr) {
+    if (!accessPageLocked(pid, firstPage)) {
         return false;
     }
 
@@ -320,13 +426,33 @@ bool MemoryManager::writeWord(
         static_cast<std::size_t>(firstAddress % frameSize_);
     const std::size_t secondOffset =
         static_cast<std::size_t>(secondAddress % frameSize_);
-
-    firstFrame->data[firstOffset] =
-        static_cast<std::uint8_t>(value & 0xFF);
-    secondFrame->data[secondOffset] =
-        static_cast<std::uint8_t>((value >> 8) & 0xFF);
-
+    Frame* firstFrame = nullptr;
+    for (Frame& frame : frames_) {
+        if (frame.occupied && frame.pid == pid && frame.page == firstPage) {
+            firstFrame = &frame;
+            break;
+        }
+    }
+    if (firstFrame == nullptr) {
+        return false;
+    }
+    firstFrame->data[firstOffset] = static_cast<std::uint8_t>(value & 0xFF);
     firstFrame->dirty = true;
+    if (firstPage != secondPage
+        && !accessPageLocked(pid, secondPage)) {
+        return false;
+    }
+    Frame* secondFrame = nullptr;
+    for (Frame& frame : frames_) {
+        if (frame.occupied && frame.pid == pid && frame.page == secondPage) {
+            secondFrame = &frame;
+            break;
+        }
+    }
+    if (secondFrame == nullptr) {
+        return false;
+    }
+    secondFrame->data[secondOffset] = static_cast<std::uint8_t>((value >> 8) & 0xFF);
     secondFrame->dirty = true;
 
     return true;
@@ -344,19 +470,37 @@ void MemoryManager::release(std::uint64_t pid) {
         }
     }
 
-    const std::string prefix = std::to_string(pid) + ":";
-
-    for (auto entry = backingPages_.begin();
-        entry != backingPages_.end();) {
-        if (entry->first.compare(0, prefix.size(), prefix) == 0) {
-            entry = backingPages_.erase(entry);
+    const std::filesystem::path original(backing_);
+    const std::filesystem::path temporary = original.string() + ".tmp";
+    std::ifstream input(backing_);
+    std::ofstream output(temporary, std::ios::trunc);
+    if (output) {
+        output << "# CSOPESY simulated backing store\n";
+        output << "# PAGE pid page hexadecimal_bytes\n";
+        std::string line;
+        while (std::getline(input, line)) {
+            std::istringstream fields(line);
+            std::string tag;
+            std::uint64_t savedPid = 0;
+            std::uint64_t savedPage = 0;
+            if (fields >> tag >> savedPid >> savedPage
+                && tag == "PAGE" && savedPid == pid) {
+                continue;
+            }
+            if (!line.empty() && line.front() != '#') {
+                output << line << '\n';
+            }
         }
-        else {
-            ++entry;
+        input.close();
+        output.close();
+        std::error_code error;
+        std::filesystem::rename(temporary, original, error);
+        if (error) {
+            std::filesystem::remove(original, error);
+            error.clear();
+            std::filesystem::rename(temporary, original, error);
         }
     }
-
-    writeBackingStore();
 }
 
 std::uint64_t MemoryManager::totalBytes() const {
