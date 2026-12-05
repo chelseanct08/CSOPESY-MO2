@@ -332,7 +332,9 @@ void Scheduler::workerFunction(std::uint32_t core) {
                     break;
                 }
 
-                delayRemaining = config.delaysPerExec;
+                delayRemaining = config.delaysPerExec > 0
+                    ? config.delaysPerExec - 1
+                    : 0;
             }
 
             if (config.scheduler == "rr"
