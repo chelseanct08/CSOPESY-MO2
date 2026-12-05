@@ -909,12 +909,18 @@ namespace {
             }
         }
 
+        const std::uint64_t totalMem = memory.totalBytes();
+        const std::uint64_t usedMem = memory.usedBytes();
+        const std::uint64_t freeMem = usedMem > totalMem ? 0 : totalMem - usedMem;
+
         std::cout << "\n========== VMSTAT ==========\n";
-        std::cout << "Total memory: " << memory.totalBytes()
+        std::cout << "Total memory: " << totalMem
             << " bytes\n";
-        std::cout << "Used memory: " << memory.usedBytes()
+        std::cout << "Used memory: " << usedMem
             << " bytes\n";
-        std::cout << "Free memory: " << memory.freeBytes()
+        std::cout << "Active memory: " << usedMem
+            << " bytes\n";
+        std::cout << "Free memory: " << freeMem
             << " bytes\n";
         std::cout << "Active processes: " << active << '\n';
         std::cout << "Inactive processes: " << inactive << '\n';
