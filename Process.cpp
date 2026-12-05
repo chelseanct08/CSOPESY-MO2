@@ -528,10 +528,14 @@ bool Process::storeVariableValue(
     std::uint16_t value,
     MemoryManager* memoryManager
 ) {
+    const std::size_t maxVariables = std::min<std::size_t>(
+        32,
+        static_cast<std::size_t>(memorySize / sizeof(std::uint16_t))
+    );
     auto slot = variableSlots.find(name);
     std::size_t slotIndex = 0;
     if (slot == variableSlots.end()) {
-        if (variableSlots.size() >= 32) {
+        if (variableSlots.size() >= maxVariables) {
             return false;
         }
         slotIndex = variableSlots.size();
@@ -623,9 +627,13 @@ void Process::executeNextInstruction(
         }
     }
 
+    const std::size_t maxVariables = std::min<std::size_t>(
+        32,
+        static_cast<std::size_t>(memorySize / sizeof(std::uint16_t))
+    );
     auto assignVariable = [&](const std::string& name, std::uint16_t value) {
         const bool alreadyAllocated = variableSlots.find(name) != variableSlots.end();
-        if (!alreadyAllocated && variableSlots.size() >= 32) {
+        if (!alreadyAllocated && variableSlots.size() >= maxVariables) {
             return;
         }
         if (!storeVariableValue(name, value, memoryManager)) {

@@ -223,8 +223,8 @@ bool Config::loadConfig(const std::string& filename) {
         }
     }
 
-    if (!parseUnsigned(settings["max-overall-mem"], parsedMaxMem) || !parseUnsigned(settings["mem-per-frame"], parsedFrame) || !parseUnsigned(settings["min-mem-per-proc"], parsedMinMem) || !parseUnsigned(settings["max-mem-per-proc"], parsedMaxProc) || parsedMaxMem < 64 || parsedMaxMem > 65536 || parsedFrame < 64 || parsedFrame > 65536 || parsedMinMem < 64 || parsedMinMem > 65536 || parsedMaxProc < parsedMinMem || parsedMaxProc > 65536 || (parsedMaxMem & (parsedMaxMem - 1)) || (parsedFrame & (parsedFrame - 1)) || (parsedMinMem & (parsedMinMem - 1)) || (parsedMaxProc & (parsedMaxProc - 1)) || parsedMaxMem % parsedFrame != 0 || parsedFrame > parsedMaxMem) {
-        std::cout << "Error: invalid memory configuration; memory values must be powers of two from 64 to 65536, and total memory must be divisible by frame size.\n";
+    if (!parseUnsigned(settings["max-overall-mem"], parsedMaxMem) || !parseUnsigned(settings["mem-per-frame"], parsedFrame) || !parseUnsigned(settings["min-mem-per-proc"], parsedMinMem) || !parseUnsigned(settings["max-mem-per-proc"], parsedMaxProc) || parsedMaxMem < 2 || parsedFrame < 2 || parsedMinMem < 2 || parsedMaxProc < parsedMinMem || (parsedMaxMem & (parsedMaxMem - 1)) || (parsedFrame & (parsedFrame - 1)) || (parsedMinMem & (parsedMinMem - 1)) || (parsedMaxProc & (parsedMaxProc - 1)) || parsedMaxMem % parsedFrame != 0 || parsedFrame > parsedMaxMem) {
+        std::cout << "Error: invalid memory configuration; memory values must be powers of two (>= 2), min-mem-per-proc <= max-mem-per-proc, and total memory must be divisible by frame size.\n";
         return false;
     }
 

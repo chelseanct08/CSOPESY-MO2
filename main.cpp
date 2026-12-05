@@ -53,7 +53,8 @@ namespace {
             0, variableNames.size() - 1
         );
 
-        const std::uint64_t dataStart = memorySize > 64 ? 64 : 6;
+        const std::uint64_t dataStart =
+            memorySize > 64 ? 64 : (memorySize >= 8 ? 6 : 0);
         const std::uint64_t slotCount =
             (memorySize >= dataStart + 2)
             ? (memorySize - dataStart) / 2

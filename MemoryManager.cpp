@@ -92,8 +92,7 @@ bool MemoryManager::allocate(
     std::lock_guard<std::mutex> lock(mutex_);
 
     if (frameSize_ == 0
-        || bytes < 64
-        || bytes > 65536
+        || bytes < 2
         || (bytes & (bytes - 1)) != 0
         ) {
         return false;
