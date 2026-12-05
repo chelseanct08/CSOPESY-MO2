@@ -53,7 +53,6 @@ private:
     Config config;
     MemoryManager memoryManager;
     SynchronizationManager synchronizationManager;
-    // Each active worker needs at least one physical frame to make progress.
     const std::uint32_t maxConcurrentProcesses;
 
     std::queue<std::shared_ptr<Process>> readyQueue;

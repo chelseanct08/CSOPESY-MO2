@@ -24,6 +24,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #ifdef _WIN32
@@ -36,14 +37,15 @@
 namespace {
     std::vector<Instruction> generateInstructions(
         const std::string& name,
-        const Config& config
+        const Config& config,
+        std::uint64_t memorySize
     ) {
         thread_local std::mt19937 generator(std::random_device{}());
 
         std::uniform_int_distribution<std::uint64_t> countDistribution(
             config.minIns, config.maxIns
         );
-        std::uniform_int_distribution<int> typeDistribution(0, 5);
+        std::uniform_int_distribution<int> typeDistribution(0, 7);
         std::uniform_int_distribution<int> valueDistribution(0, 100);
         std::uniform_int_distribution<int> sleepDistribution(1, 3);
         const std::vector<std::string> variableNames = { "x", "y", "z" };
@@ -51,43 +53,30 @@ namespace {
             0, variableNames.size() - 1
         );
 
-        const bool mockTestSixProfile =
-            config.minIns == 1000 && config.maxIns == 1000;
+        const std::uint64_t dataStart = memorySize > 64 ? 64 : 6;
+        const std::uint64_t slotCount =
+            (memorySize >= dataStart + 2)
+            ? (memorySize - dataStart) / 2
+            : 1;
+        std::uniform_int_distribution<std::uint64_t> addressSlotDistribution(
+            0, slotCount - 1
+        );
+        auto randomAddress = [&]() -> std::uint32_t {
+            if (memorySize < 2) {
+                return 0;
+            }
+            const std::uint64_t offset =
+                dataStart + addressSlotDistribution(generator) * 2;
+            return static_cast<std::uint32_t>(
+                std::min(offset, memorySize - 2)
+            );
+        };
+
         const std::uint64_t instructionCount =
             countDistribution(generator);
         std::vector<Instruction> instructions;
 
         if (instructionCount == 0) {
-            return instructions;
-        }
-
-        if (mockTestSixProfile) {
-            constexpr std::uint64_t greetingCount = 3;
-            for (std::uint64_t index = 0; index < greetingCount; ++index) {
-                instructions.push_back(
-                    Instruction::makePrint(
-                        "Hello world from " + name + "!"
-                    )
-                );
-            }
-
-            const std::vector<Instruction> loopBody = {
-                Instruction::makeAdd("x", Operand("x"), Operand(1)),
-                Instruction::makePrintVariable("Value from: ", "x"),
-                Instruction::makeAdd("y", Operand("y"), Operand(1)),
-                Instruction::makePrintVariable("Value from: ", "y"),
-                Instruction::makeAdd("z", Operand("z"), Operand(1)),
-                Instruction::makePrintVariable("Value from: ", "z")
-            };
-
-            instructions.push_back(Instruction::makeFor(loopBody, 100));
-            instructions.push_back(
-                Instruction::makeFor(
-                    { Instruction::makeSleep(0) },
-                    instructionCount - 603
-                )
-            );
-
             return instructions;
         }
 
@@ -161,6 +150,23 @@ namespace {
                 );
                 break;
 
+            case 6:
+                instructions.push_back(
+                    Instruction::makeRead(destination, randomAddress())
+                );
+                break;
+
+            case 7:
+                instructions.push_back(
+                    Instruction::makeWrite(
+                        randomAddress(),
+                        (valueDistribution(generator) % 2 == 0)
+                            ? Operand(firstVariable)
+                            : Operand(valueDistribution(generator))
+                    )
+                );
+                break;
+
             default:
                 break;
             }
@@ -190,7 +196,7 @@ namespace {
             processes.end(),
             [](const std::shared_ptr<Process>& first,
                 const std::shared_ptr<Process>& second) {
-                    return first->getName() < second->getName();
+                    return first->getPid() < second->getPid();
             }
         );
     }
@@ -212,10 +218,10 @@ namespace {
             << " \\____/ /____/\\____/_/   /_____//____/  /_/ \n\n"
             << "Welcome to CSOPESY Emulator!\n\n"
             << "Developers: \n"
-            << "    Hernaez \n"
-            << "    Liwanag \n"
-            << "    Serrano \n"
-            << "    Tamayo \n\n"
+            << "    Hernaez, Raeka \n"
+            << "    Liwanag, Ram \n"
+            << "    Serrano, Paul \n"
+            << "    Tamayo, Chelsea \n\n"
             << "Last updated: 11-04-2026\n\n"
             << "Type initialize to begin.\n";
     }
@@ -239,6 +245,7 @@ namespace {
             << "cpu-util                    Show per-core utilization and queue depth\n"
             << "process-smi                 Summarize memory and process usage\n"
             << "vmstat                      Show memory and paging statistics\n"
+            << "clear                       Clear the console and show banner\n"
             << "exit                        Exit the emulator\n";
     }
 
@@ -415,10 +422,10 @@ namespace {
         report << std::left << std::setw(19) << "Process Name"
             << std::right << std::setw(6) << "PID"
             << "   " << std::left << std::setw(23) << "Created"
-            << std::setw(11) << "Status"
+            << std::setw(12) << "Status"
             << "Instructions\n";
 
-        report << "--------------------------------------------------------------------------\n";
+        report << "---------------------------------------------------------------------------\n";
 
         const auto printSection = [&report, &processList](
             Process::State sectionState,
@@ -431,11 +438,19 @@ namespace {
                         continue;
                     }
 
+                    std::string statusText =
+                        getProcessStatus(process->getState());
+                    if (process->getState() == Process::RUNNING
+                        && process->getCpuCoreId() >= 0) {
+                        statusText =
+                            "Core: " + std::to_string(process->getCpuCoreId());
+                    }
+
                     report << std::left << std::setw(19) << process->getName()
                         << std::right << std::setw(6) << process->getPid()
                         << "   " << std::setw(23) << std::left
                         << process->getCreatedAt()
-                        << std::setw(11) << getProcessStatus(process->getState())
+                        << std::setw(12) << statusText
                         << process->getCurrentInstruction() << " / "
                         << process->getInstructionCount() << '\n';
                 }
@@ -456,6 +471,9 @@ namespace {
     }
 
     bool parseAddress(const std::string& text, std::uint32_t& address) {
+        if (text.empty() || text.front() == '-' || text.front() == '+') {
+            return false;
+        }
         try {
             std::size_t used = 0;
             unsigned long value = std::stoul(text, &used, 16);
@@ -475,10 +493,10 @@ namespace {
     Operand parseOperand(const std::string& token) {
         try {
             std::size_t used = 0;
-            long value = std::stol(token, &used, 10);
+            long long value = std::stoll(token, &used, 10);
 
             if (used == token.size()) {
-                return Operand(static_cast<int>(value));
+                return Operand(static_cast<std::int64_t>(value));
             }
         }
         catch (...) {
@@ -569,7 +587,7 @@ namespace {
                 if (!(line >> op)) continue;
                 std::string extra;
                 auto exact = [&]() { return !(line >> extra); };
-                if (op == "PRINT" || part.rfind("PRINT", 0) == 0) {
+                if (op == "PRINT" || part.rfind("PRINT(", 0) == 0) {
                     std::string expression = part.substr(5);
                     trim(expression);
                     if (expression.empty()) { valid = false; break; }
@@ -585,36 +603,60 @@ namespace {
                             quoted = !quoted;
                         else if (expression[i] == '+' && !quoted) { plus = i; break; }
                     }
-                    auto unquote = [&](std::string value) {
+                    auto extractQuotedLiteral = [&](std::string value, bool& wasQuoted) {
                         trim(value);
-                        if (value.size() >= 2 && value.front() == '"' && value.back() == '"')
-                            value = value.substr(1, value.size() - 2);
-                        trim(value);
+                        if (value.size() >= 2 && value.front() == '"' && value.back() == '"') {
+                            wasQuoted = true;
+                            return value.substr(1, value.size() - 2);
+                        }
+                        wasQuoted = false;
                         return value;
                     };
                     if (plus != std::string::npos) {
-                        const std::string prefix = unquote(expression.substr(0, plus));
-                        const std::string variable = unquote(expression.substr(plus + 1));
+                        bool prefixQuoted = false;
+                        bool varQuoted = false;
+                        const std::string prefix = extractQuotedLiteral(
+                            expression.substr(0, plus), prefixQuoted
+                        );
+                        std::string variable = extractQuotedLiteral(
+                            expression.substr(plus + 1), varQuoted
+                        );
+                        if (!varQuoted) {
+                            trim(variable);
+                        }
                         if (variable.empty()) { valid = false; break; }
                         result.push_back(Instruction::makePrintVariable(prefix, variable));
                     }
                     else {
-                        const std::string value = unquote(expression);
-                        const bool identifier = !value.empty() &&
-                            (std::isalpha(static_cast<unsigned char>(value.front())) || value.front() == '_') &&
-                            std::all_of(value.begin(), value.end(), [](unsigned char c) {
-                                return std::isalnum(c) || c == '_';
-                            });
-                        result.push_back(identifier
-                            ? Instruction::makePrintVariable("", value)
-                            : Instruction::makePrint(value));
+                        bool wasQuoted = false;
+                        const std::string value = extractQuotedLiteral(expression, wasQuoted);
+                        if (wasQuoted) {
+                            result.push_back(Instruction::makePrint(value));
+                        }
+                        else {
+                            const bool identifier = !value.empty() &&
+                                (std::isalpha(static_cast<unsigned char>(value.front())) || value.front() == '_') &&
+                                std::all_of(value.begin(), value.end(), [](unsigned char c) {
+                                    return std::isalnum(c) || c == '_';
+                                });
+                            result.push_back(identifier
+                                ? Instruction::makePrintVariable("", value)
+                                : Instruction::makePrint(value));
+                        }
                     }
                 }
                 else if (op == "DECLARE") {
                     std::string name;
-                    int value = 0;
-                    if (!(line >> name >> value) || !exact()) { valid = false; break; }
-                    result.push_back(Instruction::makeDeclare(name, value));
+                    std::string valueText;
+                    if (!(line >> name >> valueText) || !exact()) { valid = false; break; }
+                    try {
+                        std::size_t used = 0;
+                        const long long parsedValue = std::stoll(valueText, &used, 10);
+                        if (used != valueText.size()) { valid = false; break; }
+                        result.push_back(Instruction::makeDeclare(
+                            name, static_cast<std::int64_t>(parsedValue)));
+                    }
+                    catch (...) { valid = false; break; }
                 }
                 else if (op == "ADD" || op == "SUB" || op == "SUBTRACT") {
                     std::string destination, first, second;
@@ -647,23 +689,65 @@ namespace {
                     }
                     result.push_back(Instruction::makeSleep(ticks));
                 }
-                else if (op == "FOR") {
-                    std::uint64_t repeats = 0;
-                    std::string repeatText;
-                    if (!(line >> repeatText) || !parseUnsignedToken(repeatText, repeats)) {
-                        valid = false; break;
+                else if (op == "FOR" || part.rfind("FOR(", 0) == 0) {
+                    std::string tail = part.substr(3);
+                    trim(tail);
+                    if (!tail.empty() && tail.front() == '(') {
+                        if (tail.back() != ')') { valid = false; break; }
+                        std::string inner = tail.substr(1, tail.size() - 2);
+                        trim(inner);
+                        if (inner.empty() || inner.front() != '[') { valid = false; break; }
+                        bool inQuotes = false;
+                        bool escaped = false;
+                        int brackets = 0;
+                        std::size_t closeBracket = std::string::npos;
+                        for (std::size_t i = 0; i < inner.size(); ++i) {
+                            const char c = inner[i];
+                            if (escaped) { escaped = false; continue; }
+                            if (inQuotes && c == '\\') { escaped = true; continue; }
+                            if (c == '"') { inQuotes = !inQuotes; continue; }
+                            if (inQuotes) continue;
+                            if (c == '[') ++brackets;
+                            else if (c == ']') {
+                                --brackets;
+                                if (brackets == 0) {
+                                    closeBracket = i;
+                                    break;
+                                }
+                            }
+                        }
+                        if (closeBracket == std::string::npos) { valid = false; break; }
+                        const std::string body = inner.substr(1, closeBracket - 1);
+                        std::string rest = inner.substr(closeBracket + 1);
+                        trim(rest);
+                        if (rest.empty() || rest.front() != ',') { valid = false; break; }
+                        std::string repeatText = rest.substr(1);
+                        trim(repeatText);
+                        std::uint64_t repeats = 0;
+                        if (!parseUnsignedToken(repeatText, repeats)) { valid = false; break; }
+                        try {
+                            result.push_back(Instruction::makeFor(parse(body, depth + 1), repeats));
+                        }
+                        catch (...) { valid = false; break; }
                     }
-                    std::string body;
-                    std::getline(line, body);
-                    trim(body);
-                    if (body.size() < 2 || body.front() != '{' || body.back() != '}') {
-                        valid = false; break;
+                    else {
+                        std::uint64_t repeats = 0;
+                        std::string repeatText;
+                        if (!(line >> repeatText) || !parseUnsignedToken(repeatText, repeats)) {
+                            valid = false; break;
+                        }
+                        std::string body;
+                        std::getline(line, body);
+                        trim(body);
+                        if (body.size() < 2 || body.front() != '{' || body.back() != '}') {
+                            valid = false; break;
+                        }
+                        body = body.substr(1, body.size() - 2);
+                        try {
+                            result.push_back(Instruction::makeFor(parse(body, depth + 1), repeats));
+                        }
+                        catch (...) { valid = false; break; }
                     }
-                    body = body.substr(1, body.size() - 2);
-                    try {
-                        result.push_back(Instruction::makeFor(parse(body, depth + 1), repeats));
-                    }
-                    catch (...) { valid = false; break; }
                 }
                 else if (op == "SEMAPHORE" || op == "ACQUIRE" || op == "RELEASE") {
                     std::string name;
@@ -674,8 +758,7 @@ namespace {
                         if (subcommand == "DECLARE") {
                             std::string permitText;
                             if (!(line >> name >> permitText) || !exact()
-                                || !parseUnsignedToken(permitText, permits)
-                                || permits == 0) {
+                                || !parseUnsignedToken(permitText, permits)) {
                                 valid = false; break;
                             }
                         }
@@ -684,8 +767,9 @@ namespace {
                             if (name.empty()) { valid = false; break; }
                             std::string permitText;
                             if (line >> permitText) {
-                                if (!exact() || !parseUnsignedToken(permitText, permits)
-                                    || permits == 0) { valid = false; break; }
+                                if (!exact() || !parseUnsignedToken(permitText, permits)) {
+                                    valid = false; break;
+                                }
                             }
                             else if (!line.eof()) {
                                 valid = false; break;
@@ -757,34 +841,61 @@ namespace {
 
     void printProcessSmi(const Scheduler& scheduler) {
         const MemoryManager& memory = scheduler.getMemoryManager();
+        memory.flushBackingStore();
+        const std::uint64_t total = memory.totalBytes();
+        const std::uint64_t used = memory.usedBytes();
+        const double memUtil = total == 0
+            ? 0.0
+            : (static_cast<double>(used) * 100.0)
+                / static_cast<double>(total);
 
-        std::cout << "\n========== PROCESS-SMI ==========\n";
-        std::cout << "Total Memory: " << memory.totalBytes()
-            << " bytes\n";
-        std::cout << "Used Memory: " << memory.usedBytes()
-            << " bytes\n";
-        std::cout << "Free Memory: " << memory.freeBytes()
-            << " bytes\n";
-        std::cout << "Frame Size: " << memory.frameBytes()
-            << " bytes\n";
+        std::cout << "\n-----------------------------------------\n";
+        std::cout << "| PROCESS-SMI V01.00 Driver Version: 01.00 |\n";
+        std::cout << "-----------------------------------------\n";
+        std::cout << std::fixed << std::setprecision(1);
+        std::cout << "CPU-Util: " << scheduler.getCpuUtilization() << "%\n";
+        std::cout << "Memory Usage: " << used << "B / " << total << "B\n";
+        std::cout << "Memory Util: " << memUtil << "%\n";
         std::cout << "Pages Paged In: " << memory.pageIns() << '\n';
-        std::cout << "Pages Paged Out: " << memory.pageOuts()
-            << "\n\n";
-        std::cout << "Processes and memory usage:\n";
+        std::cout << "Pages Paged Out: " << memory.pageOuts() << '\n';
+        std::cout << "=========================================\n";
+        std::cout << "Running processes and memory usage:\n";
+        std::cout << "-----------------------------------------\n";
 
-        for (const auto& process : scheduler.getProcesses()) {
+        std::vector<std::shared_ptr<Process>> processList =
+            scheduler.getProcesses();
+        sortProcesses(processList);
+
+        bool anyActive = false;
+        for (const auto& process : processList) {
+            if (!process || process->getState() == Process::FINISHED) {
+                continue;
+            }
+
+            const std::size_t residentPages =
+                memory.residentPages(process->getPid());
+            if (process->getState() != Process::RUNNING
+                && residentPages == 0) {
+                continue;
+            }
+
+            anyActive = true;
             std::cout << process->getName()
-                << " PID=" << process->getPid()
-                << " VirtualMemory=" << process->getMemorySize()
-                << " bytes ResidentMemory="
-                << memory.residentPages(process->getPid()) * memory.frameBytes()
-                << " bytes ResidentPages="
-                << memory.residentPages(process->getPid()) << '\n';
+                << " " << (residentPages * memory.frameBytes()) << "B"
+                << " (PID=" << process->getPid()
+                << ", Virtual=" << process->getMemorySize() << "B"
+                << ", Pages=" << residentPages << ")\n";
         }
+
+        if (!anyActive) {
+            std::cout << "(None)\n";
+        }
+        std::cout << "-----------------------------------------\n";
     }
 
     void printVmstat(const Scheduler& scheduler) {
         const MemoryManager& memory = scheduler.getMemoryManager();
+        memory.flushBackingStore();
         std::size_t active = 0;
         std::size_t inactive = 0;
 
@@ -822,6 +933,7 @@ int main() {
     Config config;
     std::unique_ptr<Scheduler> scheduler;
     std::unordered_map<std::string, std::shared_ptr<Process>> screens;
+    std::unordered_set<std::string> customProcessNames;
     std::mutex screensMutex;
     std::string mostRecentProcessName;
 
@@ -850,6 +962,12 @@ int main() {
             if (schedulerOption == "-start") action = "scheduler-start";
             else if (schedulerOption == "-stop") action = "scheduler-stop";
             else if (schedulerOption == "-test") action = "scheduler-test";
+        }
+        else if (action == "scheduler_start") {
+            action = "scheduler-start";
+        }
+        else if (action == "scheduler_stop") {
+            action = "scheduler-stop";
         }
 
         if (action.empty()) {
@@ -888,6 +1006,10 @@ int main() {
 
         if (action == "help") {
             displayHelp();
+        }
+        else if (action == "clear") {
+            clearConsole();
+            printMainMenu();
         }
         else if (action == "screen") {
             std::string option;
@@ -956,13 +1078,40 @@ int main() {
                         }
                     }
 
-                    if (instructionText.size() >= 2 &&
-                        instructionText.front() == '"' &&
-                        instructionText.back() == '"') {
+                    const std::size_t firstInstructionChar =
+                        instructionText.find_first_not_of(" \t\r\n");
+                    if (firstInstructionChar == std::string::npos) {
+                        instructionText.clear();
+                    }
+                    else {
+                        const std::size_t lastInstructionChar =
+                            instructionText.find_last_not_of(" \t\r\n");
                         instructionText = instructionText.substr(
-                            1, instructionText.size() - 2
+                            firstInstructionChar,
+                            lastInstructionChar - firstInstructionChar + 1
                         );
                     }
+
+                    if (!inferMemory
+                        && (memorySize < 64 || memorySize > 65536
+                            || (memorySize & (memorySize - 1)) != 0)) {
+                        std::cout
+                            << "Invalid memory allocation. Use a power of 2 "
+                            << "from 64 to 65536 bytes.\n";
+                        continue;
+                    }
+
+                    if (instructionText.size() < 2
+                        || instructionText.front() != '"'
+                        || instructionText.back() != '"') {
+                        std::cout
+                            << "Invalid command: instructions must be enclosed in "
+                            << "double quotes.\n";
+                        continue;
+                    }
+                    instructionText = instructionText.substr(
+                        1, instructionText.size() - 2
+                    );
                     std::size_t escapedQuote = 0;
                     while ((escapedQuote = instructionText.find("\\\"", escapedQuote))
                         != std::string::npos) {
@@ -1004,7 +1153,17 @@ int main() {
                     catch (...) {
                         memorySize = 0;
                     }
-                    processInstructions = generateInstructions(name, config);
+
+                    if (memorySize < 64 || memorySize > 65536
+                        || (memorySize & (memorySize - 1)) != 0) {
+                        std::cout
+                            << "Invalid memory allocation. Use a power of 2 "
+                            << "from 64 to 65536 bytes.\n";
+                        continue;
+                    }
+
+                    processInstructions =
+                        generateInstructions(name, config, memorySize);
                 }
 
                 if (memorySize < 64 || memorySize > 65536
@@ -1030,6 +1189,9 @@ int main() {
                         name, processInstructions, memorySize
                     );
                     screens.emplace(name, process);
+                    if (option == "-c") {
+                        customProcessNames.insert(name);
+                    }
                     mostRecentProcessName = name;
                 }
 
@@ -1039,6 +1201,12 @@ int main() {
                 printMainMenu();
             }
             else if (option == "-r") {
+                std::string extra;
+                if (input >> extra) {
+                    std::cout << "Usage: screen -r <process_name>\n";
+                    continue;
+                }
+
                 const bool useMostRecent = name.empty();
                 if (useMostRecent) {
                     std::lock_guard<std::mutex> lock(screensMutex);
@@ -1051,6 +1219,7 @@ int main() {
                 }
 
                 std::shared_ptr<Process> process;
+                bool isCustomProcess = false;
 
                 {
                     std::lock_guard<std::mutex> lock(screensMutex);
@@ -1059,6 +1228,8 @@ int main() {
                     if (found != screens.end()) {
                         process = found->second;
                     }
+                    isCustomProcess =
+                        customProcessNames.find(name) != customProcessNames.end();
                 }
 
                 if (process && process->hasMemoryAccessViolation()) {
@@ -1074,7 +1245,10 @@ int main() {
                     continue;
                 }
 
-                if (!process || (process->isFinished() && !useMostRecent)) {
+                if (!process
+                    || (process->isFinished()
+                        && !useMostRecent
+                        && !isCustomProcess)) {
                     std::cout << "Process " << name << " not found.\n";
                     continue;
                 }
@@ -1140,7 +1314,8 @@ int main() {
                         processMemoryOptions[memoryChoice(memoryGenerator)];
 
                     auto process = std::make_shared<Process>(
-                        name, generateInstructions(name, config), memorySize
+                        name, generateInstructions(name, config, memorySize),
+                        memorySize
                     );
 
                     if (!generating) {
@@ -1158,7 +1333,8 @@ int main() {
                             name = processName.str();
 
                             process = std::make_shared<Process>(
-                                name, generateInstructions(name, config),
+                                name,
+                                generateInstructions(name, config, memorySize),
                                 memorySize
                             );
                         }

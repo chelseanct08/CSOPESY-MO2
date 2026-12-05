@@ -8,7 +8,8 @@ Scheduler::Scheduler(const Config& config)
     : config(config),
     memoryManager(config.maxOverallMem, config.memPerFrame),
     maxConcurrentProcesses(static_cast<std::uint32_t>(std::min<std::uint64_t>(
-        config.numCpu, config.maxOverallMem / config.memPerFrame))),
+        config.numCpu,
+        std::max<std::uint64_t>(1, config.maxOverallMem / config.memPerFrame)))),
     running(false),
     cpuTicks(0),
     idleCpuTicks(0),
@@ -25,14 +26,7 @@ Scheduler::~Scheduler() {
 }
 
 void Scheduler::addProcess(const std::shared_ptr<Process>& process) {
-    if (!process || process->isFinished() || !running) {
-        return;
-    }
-
-    if (!memoryManager.allocate(
-        process->getPid(),
-        process->getMemorySize())) {
-        process->setState(Process::FINISHED);
+    if (!process || !running) {
         return;
     }
 
@@ -41,12 +35,15 @@ void Scheduler::addProcess(const std::shared_ptr<Process>& process) {
 
         for (const auto& existing : processes) {
             if (existing && existing->getPid() == process->getPid()) {
-                memoryManager.release(process->getPid());
                 return;
             }
         }
 
         processes.push_back(process);
+    }
+
+    if (process->isFinished()) {
+        return;
     }
 
     {
@@ -212,8 +209,20 @@ void Scheduler::clockFunction() {
         bool processBecameReady = false;
 
         for (const std::shared_ptr<Process>& process : processSnapshot) {
-            if (process && (process->tickSleep()
-                || process->tryResumeFromSemaphore(&synchronizationManager))) {
+            if (!process) {
+                continue;
+            }
+
+            const Process::SleepTickResult sleepResult = process->tickSleep();
+            if (sleepResult == Process::SleepTickResult::BECAME_READY) {
+                std::lock_guard<std::mutex> lock(queueMutex);
+                readyQueue.push(process);
+                processBecameReady = true;
+            }
+            else if (sleepResult == Process::SleepTickResult::FINISHED) {
+                memoryManager.release(process->getPid());
+            }
+            else if (process->tryResumeFromSemaphore(&synchronizationManager)) {
                 std::lock_guard<std::mutex> lock(queueMutex);
                 readyQueue.push(process);
                 processBecameReady = true;
@@ -258,10 +267,22 @@ void Scheduler::workerFunction(std::uint32_t core) {
             continue;
         }
 
+        if (!memoryManager.allocate(
+            process->getPid(),
+            process->getMemorySize())) {
+            process->setState(Process::FINISHED);
+            memoryManager.release(process->getPid());
+            activeCores.fetch_sub(1);
+            queueCondition.notify_all();
+            continue;
+        }
+
+        process->setCpuCoreId(static_cast<int>(core));
         process->setState(Process::RUNNING);
         coreBusy[core].store(true);
 
-        std::uint64_t executedTicks = 0;
+        std::uint64_t quantumTicksUsed = 0;
+        std::uint64_t delayRemaining = 0;
         std::uint64_t observedTick = cpuTicks.load();
         std::uint64_t nextExecutionTick = observedTick + 1;
 
@@ -270,56 +291,57 @@ void Scheduler::workerFunction(std::uint32_t core) {
                 break;
             }
 
-            // Invalid addresses must be reported by Process itself.
-            // Do not confuse an invalid address with an ordinary page fault.
-            if (!process->isNextMemoryAccessValid()) {
-                process->executeNextInstruction(&memoryManager);
-                memoryManager.release(process->getPid());
-                break;
+            nextExecutionTick = observedTick + 1;
+            ++quantumTicksUsed;
+
+            if (delayRemaining > 0) {
+                --delayRemaining;
             }
+            else {
+                // Invalid addresses must be reported by Process itself.
+                // Do not confuse an invalid address with an ordinary page fault.
+                if (!process->isNextMemoryAccessValid()) {
+                    process->executeNextInstruction(
+                        &memoryManager, &synchronizationManager);
+                    memoryManager.release(process->getPid());
+                    break;
+                }
 
-            // Bring the instruction's page into a frame if it is not
-            // already resident. A replacement may evict another page.
-            const std::uint64_t page =
-                process->getNextMemoryPage(config.memPerFrame);
+                // Bring the instruction's page into a frame if it is not
+                // already resident. A replacement may evict another page.
+                const std::uint64_t page =
+                    process->getNextMemoryPage(config.memPerFrame);
 
-            if (!memoryManager.accessPage(process->getPid(), page)) {
-                process->setState(Process::FINISHED);
-                memoryManager.release(process->getPid());
-                break;
-            }
+                if (!memoryManager.accessPage(process->getPid(), page)) {
+                    process->setState(Process::FINISHED);
+                    memoryManager.release(process->getPid());
+                    break;
+                }
 
-            process->executeNextInstruction(
-                &memoryManager, &synchronizationManager);
-            ++executedTicks;
+                process->executeNextInstruction(
+                    &memoryManager, &synchronizationManager);
 
-            const Process::State state = process->getState();
+                const Process::State state = process->getState();
 
-            if (state == Process::FINISHED) {
-                memoryManager.release(process->getPid());
-                break;
-            }
+                if (state == Process::FINISHED) {
+                    memoryManager.release(process->getPid());
+                    break;
+                }
 
-            if (state == Process::WAITING) {
-                break;
+                if (state == Process::WAITING) {
+                    break;
+                }
+
+                delayRemaining = config.delaysPerExec;
             }
 
             if (config.scheduler == "rr"
-                && executedTicks >= config.quantumCycles) {
+                && quantumTicksUsed >= config.quantumCycles) {
                 break;
             }
-
-            const std::uint64_t delay =
-                config.delaysPerExec == 0
-                ? 1
-                : config.delaysPerExec;
-
-            nextExecutionTick =
-                observedTick > UINT64_MAX - delay
-                ? UINT64_MAX
-                : observedTick + delay;
         }
 
+        process->setCpuCoreId(-1);
         activeCores.fetch_sub(1);
         coreBusy[core].store(false);
         queueCondition.notify_all();

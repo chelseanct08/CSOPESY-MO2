@@ -15,10 +15,10 @@ class SynchronizationManager;
 struct Operand {
     bool isVariable;
     std::string variableName;
-    int value;
+    std::int64_t value;
 
     Operand();
-    Operand(int value);
+    Operand(std::int64_t value);
     Operand(const std::string& variableName);
 };
 
@@ -43,7 +43,7 @@ struct Instruction {
     std::string printVariable;
     Operand operand1;
     Operand operand2;
-    int value;
+    std::int64_t value;
     std::uint64_t sleepTicks;
     std::uint64_t semaphorePermits;
     std::uint64_t repeatCount;
@@ -57,7 +57,7 @@ struct Instruction {
         const std::string& prefix,
         const std::string& variable
     );
-    static Instruction makeDeclare(const std::string& variable, int value);
+    static Instruction makeDeclare(const std::string& variable, std::int64_t value);
     static Instruction makeAdd(
         const std::string& destination,
         const Operand& first,
@@ -97,6 +97,12 @@ public:
         FINISHED
     };
 
+    enum class SleepTickResult {
+        UNCHANGED,
+        BECAME_READY,
+        FINISHED
+    };
+
     Process(
         const std::string& name,
         const std::vector<Instruction>& instructions,
@@ -118,6 +124,8 @@ public:
     State getState() const;
     void setState(State newState);
     bool isFinished() const;
+    int getCpuCoreId() const;
+    void setCpuCoreId(int coreId);
 
     std::size_t getInstructionCount() const;
     std::size_t getCurrentInstruction() const;
@@ -134,7 +142,7 @@ public:
     bool tryResumeFromSemaphore(
         SynchronizationManager* synchronizationManager
     );
-    bool tickSleep();
+    SleepTickResult tickSleep();
 
 private:
     std::string name;
@@ -147,6 +155,7 @@ private:
     std::string memoryAccessViolationTime;
 
     State state;
+    int cpuCoreId;
 
     struct ExecutionFrame {
         const std::vector<Instruction>* body;
@@ -171,12 +180,16 @@ private:
     mutable std::mutex processMutex;
 
     const Instruction* nextExecutableInstruction();
+    const Instruction* peekNextExecutableInstruction() const;
 
     static std::size_t countExecutableInstructions(
         const std::vector<Instruction>& source
     );
 
-    std::int64_t getOperandValue(const Operand& operand);
+    std::int64_t getOperandValue(
+        const Operand& operand,
+        MemoryManager* memoryManager
+    );
     bool storeVariableValue(
         const std::string& name,
         std::uint16_t value,

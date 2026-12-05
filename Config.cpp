@@ -40,7 +40,7 @@ Config::Config() {
     minIns = 10;
     maxIns = 20;
     delaysPerExec = 0;
-    maxOverallMem = 1ULL << 20;
+    maxOverallMem = 16384;
     memPerFrame = 1ULL << 8;
     minMemPerProc = 1ULL << 6;
     maxMemPerProc = 1ULL << 16;
@@ -162,7 +162,12 @@ bool Config::loadConfig(const std::string& filename) {
     std::uint64_t parsedDelay = 0;
     std::uint64_t parsedMaxMem = 0, parsedFrame = 0, parsedMinMem = 0, parsedMaxProc = 0;
 
-    const std::string parsedScheduler = settings["scheduler"];
+    std::string parsedScheduler = settings["scheduler"];
+    if (parsedScheduler.size() >= 2
+        && parsedScheduler.front() == '"'
+        && parsedScheduler.back() == '"') {
+        parsedScheduler = parsedScheduler.substr(1, parsedScheduler.size() - 2);
+    }
     if (parsedScheduler != "fcfs" && parsedScheduler != "rr") {
         std::cout << "Error: scheduler must be fcfs or rr.\n";
         return false;

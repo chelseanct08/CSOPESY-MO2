@@ -63,7 +63,7 @@ Operand::Operand()
     : isVariable(false), value(0) {
 }
 
-Operand::Operand(int value)
+Operand::Operand(std::int64_t value)
     : isVariable(false), value(value) {
 }
 
@@ -100,7 +100,7 @@ Instruction Instruction::makePrintVariable(
 
 Instruction Instruction::makeDeclare(
     const std::string& variable,
-    int value
+    std::int64_t value
 ) {
     Instruction instruction;
     instruction.type = DECLARE;
@@ -205,6 +205,7 @@ Process::Process(
     memoryAccessViolation(false),
     invalidAddress(0),
     state(READY),
+    cpuCoreId(-1),
     instructionIndex(0),
     instructionCount(0),
     remainingSleepTicks(0),
@@ -251,6 +252,43 @@ const Instruction* Process::nextExecutableInstruction() {
 
         if (instruction.repeatCount > 0 && !instruction.body.empty()) {
             executionStack.push_back({
+                &instruction.body,
+                0,
+                instruction.repeatCount
+                });
+        }
+    }
+
+    return nullptr;
+}
+
+const Instruction* Process::peekNextExecutableInstruction() const {
+    std::vector<ExecutionFrame> stack = executionStack;
+
+    while (!stack.empty()) {
+        ExecutionFrame& frame = stack.back();
+
+        if (frame.nextIndex >= frame.body->size()) {
+            if (frame.repeatsRemaining > 1) {
+                --frame.repeatsRemaining;
+                frame.nextIndex = 0;
+            }
+            else {
+                stack.pop_back();
+            }
+
+            continue;
+        }
+
+        const Instruction& instruction =
+            (*frame.body)[frame.nextIndex++];
+
+        if (instruction.type != Instruction::FOR) {
+            return &instruction;
+        }
+
+        if (instruction.repeatCount > 0 && !instruction.body.empty()) {
+            stack.push_back({
                 &instruction.body,
                 0,
                 instruction.repeatCount
@@ -322,21 +360,25 @@ std::uint64_t Process::getNextMemoryPage(
 ) const {
     std::lock_guard<std::mutex> lock(processMutex);
 
-    if (frameSize == 0 || executionStack.empty()) {
+    if (frameSize == 0) {
         return 0;
     }
 
-    const ExecutionFrame& frame = executionStack.back();
-
-    if (frame.nextIndex >= frame.body->size()) {
+    const Instruction* next = peekNextExecutableInstruction();
+    if (next == nullptr) {
         return 0;
     }
 
-    const Instruction& next = (*frame.body)[frame.nextIndex];
+    if (next->type == Instruction::READ ||
+        next->type == Instruction::WRITE) {
+        return static_cast<std::uint64_t>(next->memoryAddress) / frameSize;
+    }
 
-    if (next.type == Instruction::READ ||
-        next.type == Instruction::WRITE) {
-        return static_cast<std::uint64_t>(next.memoryAddress) / frameSize;
+    if (next->type == Instruction::DECLARE
+        || next->type == Instruction::ADD
+        || next->type == Instruction::SUBTRACT
+        || (next->type == Instruction::PRINT && !next->printVariable.empty())) {
+        return 0;
     }
 
     const std::uint64_t pageCount =
@@ -354,24 +396,17 @@ std::uint64_t Process::getNextMemoryPage(
 bool Process::isNextMemoryAccessValid() const {
     std::lock_guard<std::mutex> lock(processMutex);
 
-    if (executionStack.empty()) {
+    const Instruction* next = peekNextExecutableInstruction();
+    if (next == nullptr) {
         return true;
     }
 
-    const ExecutionFrame& frame = executionStack.back();
-
-    if (frame.nextIndex >= frame.body->size()) {
+    if (next->type != Instruction::READ &&
+        next->type != Instruction::WRITE) {
         return true;
     }
 
-    const Instruction& next = (*frame.body)[frame.nextIndex];
-
-    if (next.type != Instruction::READ &&
-        next.type != Instruction::WRITE) {
-        return true;
-    }
-
-    const std::uint64_t address = next.memoryAddress;
+    const std::uint64_t address = next->memoryAddress;
 
     return address < memorySize && memorySize - address >= 2;
 }
@@ -404,6 +439,16 @@ void Process::setState(State newState) {
 bool Process::isFinished() const {
     std::lock_guard<std::mutex> lock(processMutex);
     return state == FINISHED;
+}
+
+int Process::getCpuCoreId() const {
+    std::lock_guard<std::mutex> lock(processMutex);
+    return cpuCoreId;
+}
+
+void Process::setCpuCoreId(int coreId) {
+    std::lock_guard<std::mutex> lock(processMutex);
+    cpuCoreId = coreId;
 }
 
 std::size_t Process::getInstructionCount() const {
@@ -444,9 +489,29 @@ std::uint16_t Process::clampValue(std::int64_t value) {
     return static_cast<std::uint16_t>(value);
 }
 
-std::int64_t Process::getOperandValue(const Operand& operand) {
+std::int64_t Process::getOperandValue(
+    const Operand& operand,
+    MemoryManager* memoryManager
+) {
     if (!operand.isVariable) {
         return clampValue(operand.value);
+    }
+
+    const auto slot = variableSlots.find(operand.variableName);
+    if (slot == variableSlots.end()) {
+        return 0;
+    }
+
+    if (memoryManager != nullptr) {
+        std::uint16_t value = 0;
+        if (memoryManager->readWord(
+            pid,
+            static_cast<std::uint32_t>(slot->second * sizeof(std::uint16_t)),
+            value
+        )) {
+            variables[operand.variableName] = value;
+            return value;
+        }
     }
 
     const auto found = variables.find(operand.variableName);
@@ -578,7 +643,9 @@ void Process::executeNextInstruction(
             logs.push_back(
                 instruction.text
                 + std::to_string(
-                    getOperandValue(Operand(instruction.printVariable))
+                    getOperandValue(
+                        Operand(instruction.printVariable), memoryManager
+                    )
                 )
             );
         }
@@ -589,16 +656,20 @@ void Process::executeNextInstruction(
         break;
 
     case Instruction::ADD: {
-        const std::int64_t first = getOperandValue(instruction.operand1);
-        const std::int64_t second = getOperandValue(instruction.operand2);
+        const std::int64_t first =
+            getOperandValue(instruction.operand1, memoryManager);
+        const std::int64_t second =
+            getOperandValue(instruction.operand2, memoryManager);
 
         assignVariable(instruction.variable, clampValue(first + second));
         break;
     }
 
     case Instruction::SUBTRACT: {
-        const std::int64_t first = getOperandValue(instruction.operand1);
-        const std::int64_t second = getOperandValue(instruction.operand2);
+        const std::int64_t first =
+            getOperandValue(instruction.operand1, memoryManager);
+        const std::int64_t second =
+            getOperandValue(instruction.operand2, memoryManager);
 
         assignVariable(instruction.variable, clampValue(first - second));
         break;
@@ -634,7 +705,8 @@ void Process::executeNextInstruction(
             break;
         }
 
-        const std::int64_t value = getOperandValue(instruction.operand1);
+        const std::int64_t value =
+            getOperandValue(instruction.operand1, memoryManager);
 
         if (!memoryManager->writeWord(
             pid,
@@ -707,24 +779,24 @@ bool Process::tryResumeFromSemaphore(
     return true;
 }
 
-bool Process::tickSleep() {
+Process::SleepTickResult Process::tickSleep() {
     std::lock_guard<std::mutex> lock(processMutex);
 
     if (state != WAITING || remainingSleepTicks == 0) {
-        return false;
+        return SleepTickResult::UNCHANGED;
     }
 
     --remainingSleepTicks;
 
     if (remainingSleepTicks != 0) {
-        return false;
+        return SleepTickResult::UNCHANGED;
     }
 
     if (instructionIndex >= instructionCount) {
         state = FINISHED;
-        return false;
+        return SleepTickResult::FINISHED;
     }
 
     state = READY;
-    return true;
+    return SleepTickResult::BECAME_READY;
 }

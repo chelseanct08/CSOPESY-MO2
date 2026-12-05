@@ -6,7 +6,7 @@ bool SynchronizationManager::declareSemaphore(
     const std::string& name,
     std::uint64_t permits
 ) {
-    if (name.empty() || permits == 0) {
+    if (name.empty()) {
         return false;
     }
     std::lock_guard<std::mutex> lock(mutex_);
