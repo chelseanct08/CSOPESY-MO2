@@ -196,12 +196,14 @@ Instruction Instruction::makeFor(
 Process::Process(
     const std::string& name,
     const std::vector<Instruction>& instructions,
-    std::uint64_t memorySize
+    std::uint64_t memorySize,
+    bool allowOversizedMemory
 )
     : name(name),
     createdAt(getCurrentDateTime()),
     pid(nextProcessId.fetch_add(1)),
     memorySize(memorySize),
+    allowOversizedMemory_(allowOversizedMemory),
     memoryAccessViolation(false),
     invalidAddress(0),
     state(READY),
@@ -353,6 +355,10 @@ std::uint64_t Process::getPid() const {
 
 std::uint64_t Process::getMemorySize() const {
     return memorySize;
+}
+
+bool Process::allowsOversizedMemory() const {
+    return allowOversizedMemory_;
 }
 
 std::uint64_t Process::getNextMemoryPage(

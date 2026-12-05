@@ -241,6 +241,8 @@ void Scheduler::workerFunction(std::uint32_t core) {
     while (running.load()) {
         std::shared_ptr<Process> process;
 
+        bool insufficientMemory = false;
+
         {
             std::unique_lock<std::mutex> lock(queueMutex);
 
@@ -256,7 +258,23 @@ void Scheduler::workerFunction(std::uint32_t core) {
 
             process = readyQueue.front();
             readyQueue.pop();
-            activeCores.fetch_add(1);
+
+            if (process
+                && !process->allowsOversizedMemory()
+                && process->getMemorySize() > config.maxOverallMem) {
+                readyQueue.push(process);
+                insufficientMemory = true;
+            }
+            else {
+                activeCores.fetch_add(1);
+            }
+        }
+
+        if (insufficientMemory) {
+            std::uint64_t observed = 0;
+            waitForCpuTick(cpuTicks.load() + 1, observed);
+            queueCondition.notify_all();
+            continue;
         }
 
         if (!process

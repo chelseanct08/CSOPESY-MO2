@@ -1193,7 +1193,8 @@ int main() {
                     }
 
                     process = std::make_shared<Process>(
-                        name, processInstructions, memorySize
+                        name, processInstructions, memorySize,
+                        option == "-c"
                     );
                     screens.emplace(name, process);
                     if (option == "-c") {

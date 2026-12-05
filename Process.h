@@ -106,13 +106,15 @@ public:
     Process(
         const std::string& name,
         const std::vector<Instruction>& instructions,
-        std::uint64_t memorySize = 256
+        std::uint64_t memorySize = 256,
+        bool allowOversizedMemory = false
     );
 
     const std::string& getName() const;
     const std::string& getCreatedAt() const;
     std::uint64_t getPid() const;
     std::uint64_t getMemorySize() const;
+    bool allowsOversizedMemory() const;
 
     std::uint64_t getNextMemoryPage(std::uint64_t frameSize) const;
     bool isNextMemoryAccessValid() const;
@@ -149,6 +151,7 @@ private:
     std::string createdAt;
     std::uint64_t pid;
     std::uint64_t memorySize;
+    bool allowOversizedMemory_;
 
     bool memoryAccessViolation;
     std::uint32_t invalidAddress;
